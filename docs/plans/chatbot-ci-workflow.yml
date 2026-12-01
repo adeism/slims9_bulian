@@ -1,0 +1,86 @@
+# SALIN berkas ini ke `.github/workflows/chatbot.yml` bila token push Anda
+# tidak punya izin `workflows` (GitHub App menolak menulis alur kerja).
+#   mkdir -p .github/workflows && cp docs/plans/chatbot-ci-workflow.yml .github/workflows/chatbot.yml
+#
+name: Chatbot & CLI-Anything
+
+# The suite is offline on purpose: no database, no network, no session store.
+# That is what makes a matrix cheap enough to run on every push.
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  php:
+    name: PHP ${{ matrix.php }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 7.4 is the floor the README claims; 8.3 and 8.5 are what current
+        # distributions ship, and 8.5 is where deprecations appear first.
+        php: ['7.4', '8.3', '8.5']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          ini-values: error_reporting=E_ALL
+
+      - name: Lint every plugin file
+        run: |
+          set -euo pipefail
+          find plugins -name '*.php' -print0 | while IFS= read -r -d '' file; do
+            php -l "$file" > /dev/null
+          done
+          echo "lint ok"
+
+      - name: Self-test suite
+        env:
+          CHATBOT_TESTS: '1'
+        run: php -d error_reporting=E_ALL plugins/chatbot/tests/run.php
+
+      - name: Fail on deprecations
+        # Warnings and deprecations are printed but do not fail the suite by
+        # themselves; on the newest PHP they must.
+        if: matrix.php == '8.5'
+        env:
+          CHATBOT_TESTS: '1'
+        run: |
+          set -euo pipefail
+          output=$(php -d error_reporting=E_ALL -d display_errors=1 plugins/chatbot/tests/run.php 2>&1)
+          echo "$output" | tail -5
+          if echo "$output" | grep -Eq 'Deprecated:|Warning:|Notice:'; then
+            echo "::error::PHP deprecations or warnings reported"
+            echo "$output" | grep -E 'Deprecated:|Warning:|Notice:' | head -20
+            exit 1
+          fi
+
+  python:
+    name: cli-anything (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install
+        working-directory: cli-anything
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e '.[dev]'
+
+      - name: pytest
+        working-directory: cli-anything
+        run: pytest
