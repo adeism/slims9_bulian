@@ -30,6 +30,10 @@ $plugin->register('custom_api_route', function ($router) {
 
     /* ---------- read endpoints ---------- */
 
+    $router->map('GET', '/cli-anything/v1/schema', function () use ($bridge) {
+        $bridge()->dispatch('schema');
+    });
+
     $router->map('GET', '/cli-anything/v1/status', function () use ($bridge) {
         $bridge()->dispatch('doctor');
     });
@@ -52,6 +56,26 @@ $plugin->register('custom_api_route', function ($router) {
 
     $router->map('GET', '/cli-anything/v1/loan', function () use ($bridge) {
         $bridge()->dispatch('loan.list');
+    });
+
+    $router->map('GET', '/cli-anything/v1/member', function () use ($bridge) {
+        $bridge()->dispatch('member.list');
+    });
+
+    $router->map('GET', '/cli-anything/v1/fines', function () use ($bridge) {
+        $bridge()->dispatch('fines.list');
+    });
+
+    $router->map('GET', '/cli-anything/v1/reserve', function () use ($bridge) {
+        $bridge()->dispatch('reserve.list');
+    });
+
+    $router->map('GET', '/cli-anything/v1/loan/history', function () use ($bridge) {
+        $bridge()->dispatch('loan.history');
+    });
+
+    $router->map('GET', '/cli-anything/v1/calendar', function () use ($bridge) {
+        $bridge()->dispatch('calendar.list');
     });
 
     $router->map('GET', '/cli-anything/v1/report/summary', function () use ($bridge) {

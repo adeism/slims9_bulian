@@ -137,7 +137,7 @@ final class LlmBreaker
     {
         $dir = dirname($this->path);
 
-        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+        if (!LogStore::ensureDir($dir)) {
             return;
         }
 

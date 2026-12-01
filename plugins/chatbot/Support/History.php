@@ -42,7 +42,7 @@ final class History
             'per_page' => self::PER_PAGE,
         ];
 
-        foreach (['surface', 'role', 'intent', 'faq_id'] as $key) {
+        foreach (['surface', 'role', 'intent', 'faq_id', 'stage'] as $key) {
             $value = isset($query[$key]) ? trim((string)$query[$key]) : '';
 
             if ($value !== '') {
@@ -120,7 +120,7 @@ final class History
             return '';
         }
 
-        fputcsv($handle, ['time', 'surface', 'role', 'intent', 'faq_id', 'guard', 'feedback', 'ms', 'question']);
+        fputcsv($handle, ['time', 'surface', 'role', 'intent', 'stage', 'faq_id', 'guard', 'feedback', 'ms', 'tokens_in', 'tokens_out', 'question'], ',', '"', '');
         $written = 0;
 
         foreach ($rows as $row) {
@@ -133,12 +133,15 @@ final class History
                 (string)($row['surface'] ?? ''),
                 (string)($row['role'] ?? ''),
                 (string)($row['intent'] ?? ''),
+                (string)($row['stage'] ?? ''),
                 (string)($row['faq_id'] ?? ''),
                 (string)($row['guard'] ?? ''),
                 (string)($row['feedback'] ?? ''),
                 (string)($row['ms'] ?? ''),
+                (string)($row['tokens_in'] ?? ''),
+                (string)($row['tokens_out'] ?? ''),
                 (string)($row['q'] ?? ''),
-            ]);
+            ], ',', '"', '');
 
             $written++;
         }
@@ -178,8 +181,10 @@ final class History
             $out[] = '<td><a href="' . self::e($href) . '">' . self::e(substr($req, 0, 8)) . '</a><br><small>'
                 . self::e((string)($row['ts'] ?? '')) . '</small></td>';
             $out[] = '<td>' . self::e((string)($row['q'] ?? '')) . '</td>';
+            $stage = (string)($row['stage'] ?? '');
             $out[] = '<td>' . self::e((string)($row['intent'] ?? 'none'))
-                . '<br><small>' . self::e((string)($row['surface'] ?? '') . ' · ' . (string)($row['role'] ?? '')) . '</small></td>';
+                . '<br><small>' . self::e((string)($row['surface'] ?? '') . ' · ' . (string)($row['role'] ?? ''))
+                . ($stage === '' ? '' : ' · ' . self::e($stage)) . '</small></td>';
             $out[] = '<td>' . self::e(self::feedbackLabel((string)($row['feedback'] ?? ''), $locale)) . '</td>';
             $out[] = '<td>' . (int)($row['ms'] ?? 0) . '</td>';
             $out[] = '</tr>';
@@ -188,6 +193,47 @@ final class History
         $out[] = '</tbody></table>';
 
         return implode('', $out);
+    }
+
+    /**
+     * The stages the history can be narrowed to.
+     *
+     * `llm` is written by the engine when a model answer was shown; the
+     * other three are the reasons no model text reached the visitor. Before
+     * this filter existed, "did the model answer anything?" had no answer in
+     * the UI even though every row carried the value.
+     *
+     * @return array<int,string>
+     */
+    public static function stages(): array
+    {
+        return ['', 'faq', 'exact', 'prefix', 'suggestion', 'llm', 'llm-error', 'llm-circuit', 'llm-throttled', 'llm-budget'];
+    }
+
+    /**
+     * Translate a stage key, falling back to the raw value for ones added
+     * later.
+     *
+     * @param string $stage
+     * @param string $locale
+     * @return string
+     */
+    public static function stageLabel(string $stage, string $locale): string
+    {
+        if ($stage === '') {
+            return Lang::t($locale, 'history_stage_any');
+        }
+
+        $messages = Lang::messages($locale);
+
+        if (!isset($messages['history_stage_any'])) {
+            $messages = Lang::messages('en');
+        }
+
+        $key = 'history_stage_' . str_replace('-', '_', $stage);
+
+        // An unknown stage (a future one) is shown verbatim, not as a key.
+        return (string)($messages[$key] ?? $stage);
     }
 
     /**

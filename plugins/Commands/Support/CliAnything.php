@@ -105,6 +105,10 @@ class CliAnything
             'backup_dir' => '',
             // Default page size for list endpoints
             'default_limit' => 20,
+            // Per-caller request counter for the HTTP bridge (empty = default)
+            'rate_file' => '',
+            // Include internal error text in HTTP errors (never in production)
+            'debug' => false,
         ];
     }
 
@@ -130,6 +134,8 @@ class CliAnything
             'allow_bulk' => 'SLIMS_CLI_ANYTHING_ALLOW_BULK',
             'backup_dir' => 'SLIMS_CLI_ANYTHING_BACKUP_DIR',
             'user_id' => 'SLIMS_CLI_ANYTHING_USER_ID',
+            'rate_file' => 'SLIMS_CLI_ANYTHING_RATE_FILE',
+            'debug' => 'SLIMS_CLI_ANYTHING_DEBUG',
         ];
 
         foreach ($envMap as $key => $variable) {
@@ -289,6 +295,13 @@ class CliAnything
             ],
         ];
 
+        // The chatbot reads through this same service, so a check that only
+        // exists in `chatbot:selftest` is invisible to the operator who runs
+        // `clianything:doctor` first. Read the chatbot's own state without
+        // requiring its classes: a missing plugin is a finding, not a crash.
+        $chatbot = $this->chatbotChecks();
+        $checks = array_merge($checks, $chatbot['checks']);
+
         return [
             'instance' => [
                 'slims_name' => defined('SENAYAN_VERSION') ? SENAYAN_VERSION : 'unknown',
@@ -310,7 +323,66 @@ class CliAnything
             ],
             'counts' => $counts,
             'checks' => $checks,
+            'chatbot' => $chatbot['state'],
         ];
+    }
+
+    /**
+     * What `chatbot:selftest` would say, in three checks.
+     *
+     * Deliberately tolerant: the chatbot plugin may not be installed, in
+     * which case the console still works and doctor says so once.
+     *
+     * @return array{checks:array,state:array}
+     */
+    private function chatbotChecks(): array
+    {
+        $root = SB . 'plugins' . DS . 'chatbot' . DS;
+        $enabled = is_file($root . 'bootstrap.php');
+        $configFile = SB . 'config' . DS . 'chatbot.php';
+        // Same file the HTTP bridge uses, so doctor answers "will the bridge
+        // be able to keep its counters" rather than a second guess.
+        $rate = (string)$this->option('rate_file', 'files' . DS . 'chatbot' . DS . 'cli-anything-rate.json');
+
+        $checks = [[
+            'name' => 'chatbot_plugin',
+            'ok' => $enabled,
+            'detail' => $enabled
+                ? 'plugins/chatbot is present; `php index.php chatbot:selftest` runs the offline suite.'
+                : 'plugins/chatbot is not installed; only the CLI and HTTP bridge are available.',
+        ]];
+
+        $state = [
+            'installed' => $enabled,
+            'config_file' => is_file($configFile),
+            'bridge_rate_file' => $rate,
+        ];
+
+        if ($enabled) {
+            $data = SB . 'files' . DS . 'chatbot';
+
+            $checks[] = [
+                'name' => 'chatbot_data_dir',
+                'ok' => !is_dir($data) || is_writable($data),
+                'detail' => $data . ' (conversation log, pending confirmations, model key overlay)',
+            ];
+
+            $checks[] = [
+                'name' => 'chatbot_llm_overlay',
+                'ok' => !is_dir($data) || !is_file($data . DS . 'llm.php') || is_readable($data . DS . 'llm.php'),
+                'detail' => 'files/chatbot/llm.php holds the key the staff page wrote; it must not be readable over HTTP.',
+            ];
+
+            $state['llm_overlay'] = is_file($data . DS . 'llm.php');
+        }
+
+        $checks[] = [
+            'name' => 'bridge_rate_file',
+            'ok' => is_dir(dirname($rate)) ? is_writable(dirname($rate)) : is_writable(SB . 'files'),
+            'detail' => $rate,
+        ];
+
+        return ['checks' => $checks, 'state' => $state];
     }
 
     // -----------------------------------------------------------------
@@ -1111,6 +1183,363 @@ class CliAnything
         ];
     }
 
+    /**
+     * Search members. `memberGet()` needs the id exactly; answering "whose
+     * card expired this month" or "the member called Rina" had no reader at
+     * all before this, even though the table has the fields.
+     *
+     * PII stays masked unless the caller is allowed to reveal it, because a
+     * list is exactly where an agent would otherwise page through addresses.
+     *
+     * @param string $status active|expired|pending|all
+     * @param string $q      substring of member id or name
+     * @param int    $limit
+     * @param int    $offset
+     * @param bool   $redact
+     * @return array
+     */
+    public function memberList(string $status = 'active', string $q = '', int $limit = 20, int $offset = 0, bool $redact = true): array
+    {
+        $status = strtolower(trim($status === '' ? 'active' : $status));
+        $limit = $this->normalizeLimit($limit);
+        $offset = max(0, $offset);
+        $q = trim($q);
+
+        $conditions = [
+            'active' => 'm.is_pending = 0 AND (m.expire_date IS NULL OR m.expire_date >= CURDATE())',
+            'expired' => 'm.expire_date IS NOT NULL AND m.expire_date < CURDATE()',
+            'pending' => 'm.is_pending = 1',
+            'all' => '1 = 1',
+        ];
+
+        if (!isset($conditions[$status])) {
+            throw new CliAnythingException('INVALID_ARGUMENT', 'Unknown member status: ' . $status . '. Use active, expired, pending or all.');
+        }
+
+        $where = $conditions[$status];
+        $params = [];
+
+        if ($q !== '') {
+            $where .= ' AND (m.member_id LIKE ? OR m.member_name LIKE ?)';
+            $like = '%' . str_replace(['%', '_'], ['\%', '\_'], $q) . '%';
+            $params[] = $like;
+            $params[] = $like;
+        }
+
+        $sql = "SELECT m.member_id, m.member_name, m.member_email, m.member_phone,
+                       m.member_address, m.member_since_date, m.register_date,
+                       m.expire_date, m.is_pending, mt.member_type_name
+                FROM member m
+                LEFT JOIN mst_member_type mt ON mt.member_type_id = m.member_type_id
+                WHERE $where
+                ORDER BY m.member_id ASC
+                LIMIT " . $limit . ' OFFSET ' . $offset;
+
+        $items = [];
+
+        foreach ($this->rows($sql, $params) as $row) {
+            $row['is_pending'] = (int)$row['is_pending'] === 1;
+            $row['is_expired'] = $row['expire_date'] !== null && $row['expire_date'] < date('Y-m-d');
+            $items[] = $redact ? $this->redactMember($row) : $row;
+        }
+
+        $total = (int)$this->scalar("SELECT COUNT(*) AS total FROM member m WHERE $where", $params);
+
+        return [
+            'items' => $items,
+            'count' => count($items),
+            'total' => $total,
+            'status' => $status,
+            'q' => $q,
+            'limit' => $limit,
+            'offset' => $offset,
+            'pii_redacted' => $redact,
+        ];
+    }
+
+    /**
+     * The fine rows, not just their sum. `memberGet()` reports one number;
+     * "what is this fine for" needs the description and the date.
+     *
+     * @param string $memberId required for a member, optional for staff
+     * @param string $from     YYYY-MM-DD inclusive
+     * @param string $to       YYYY-MM-DD inclusive
+     * @param int    $limit
+     * @param int    $offset
+     * @return array
+     */
+    public function finesList(string $memberId = '', string $from = '', string $to = '', int $limit = 20, int $offset = 0): array
+    {
+        $limit = $this->normalizeLimit($limit);
+        $offset = max(0, $offset);
+
+        $where = '1 = 1';
+        $params = [];
+
+        if (trim($memberId) !== '') {
+            $where .= ' AND member_id = ?';
+            $params[] = trim($memberId);
+        }
+
+        if ($from !== '') {
+            $where .= ' AND fines_date >= ?';
+            $params[] = $from;
+        }
+
+        if ($to !== '') {
+            $where .= ' AND fines_date <= ?';
+            $params[] = $to;
+        }
+
+        $sql = "SELECT fines_id, fines_date, member_id, description, debet, credit
+                FROM fines
+                WHERE $where
+                ORDER BY fines_date DESC, fines_id DESC
+                LIMIT " . $limit . ' OFFSET ' . $offset;
+
+        $items = [];
+        $total = 0;
+        $balance = 0;
+
+        foreach ($this->rows($sql, $params) as $row) {
+            $row['fines_id'] = (int)$row['fines_id'];
+            $row['debet'] = (int)$row['debet'];
+            $row['credit'] = (int)$row['credit'];
+            $balance += $row['debet'] - $row['credit'];
+            $items[] = $row;
+        }
+
+        $total = (int)$this->scalar("SELECT COUNT(*) AS total FROM fines WHERE $where", $params);
+
+        // The sum belongs to the filter, not to the page: a caller asking for
+        // one member must not see another member's balance in it.
+        $sumRow = $this->row("SELECT COALESCE(SUM(debet - credit), 0) AS bal, COALESCE(SUM(debet), 0) AS debit, COALESCE(SUM(credit), 0) AS paid FROM fines WHERE $where", $params);
+
+        return [
+            'items' => $items,
+            'count' => count($items),
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+            'member_id' => trim($memberId) === '' ? null : trim($memberId),
+            'from' => $from,
+            'to' => $to,
+            'fines' => [
+                'balance' => (int)($sumRow['bal'] ?? 0),
+                'charged' => (int)($sumRow['debit'] ?? 0),
+                'paid' => (int)($sumRow['paid'] ?? 0),
+                'page_balance' => $balance,
+            ],
+        ];
+    }
+
+    /**
+     * Who is waiting for an item.
+     *
+     * `reserve` was the one circulation table with no reader, even though the
+     * engine already consults it to refuse a renewal. Reading is safe and
+     * enough for the first phase: the booking rules themselves (member type
+     * `enable_reserve`, `reserve_limit`) stay in the GUI.
+     *
+     * @param string $status active|expired|all
+     * @param string $memberId
+     * @param int    $biblioId
+     * @param string $itemCode
+     * @param int    $limit
+     * @param int    $offset
+     * @return array
+     */
+    public function reserveList(string $status = 'active', string $memberId = '', int $biblioId = 0, string $itemCode = '', int $limit = 20, int $offset = 0): array
+    {
+        $status = strtolower(trim($status === '' ? 'active' : $status));
+        $limit = $this->normalizeLimit($limit);
+        $offset = max(0, $offset);
+
+        // SLiMS stores only the booking date; there is no expiry column, so
+        // an old booking is still "active" until staff cancel it. The status
+        // filter therefore separates recent from old, and says so in the key.
+        $conditions = [
+            'active' => '1 = 1',
+            'recent' => 'r.reserve_date >= DATE_SUB(NOW(), INTERVAL 7 DAY)',
+            'expired' => 'r.reserve_date < DATE_SUB(NOW(), INTERVAL 7 DAY)',
+            'all' => '1 = 1',
+        ];
+
+        if (!isset($conditions[$status])) {
+            throw new CliAnythingException('INVALID_ARGUMENT', 'Unknown reserve status: ' . $status . '. Use active, recent, expired or all.');
+        }
+
+        $where = $conditions[$status];
+        $params = [];
+
+        if (trim($memberId) !== '') {
+            $where .= ' AND r.member_id = ?';
+            $params[] = trim($memberId);
+        }
+
+        if ($biblioId > 0) {
+            $where .= ' AND r.biblio_id = ?';
+            $params[] = $biblioId;
+        }
+
+        if (trim($itemCode) !== '') {
+            $where .= ' AND r.item_code = ?';
+            $params[] = trim($itemCode);
+        }
+
+        $sql = "SELECT r.reserve_id, r.member_id, m.member_name, mt.member_type_name,
+                       r.biblio_id, b.title, r.item_code, r.reserve_date,
+                       DATEDIFF(NOW(), r.reserve_date) AS waiting_days
+                FROM reserve r
+                LEFT JOIN member m ON m.member_id = r.member_id
+                LEFT JOIN mst_member_type mt ON mt.member_type_id = m.member_type_id
+                LEFT JOIN biblio b ON b.biblio_id = r.biblio_id
+                WHERE $where
+                ORDER BY r.reserve_date ASC, r.reserve_id ASC
+                LIMIT " . $limit . ' OFFSET ' . $offset;
+
+        $items = [];
+
+        foreach ($this->rows($sql, $params) as $row) {
+            $row['reserve_id'] = (int)$row['reserve_id'];
+            $row['biblio_id'] = (int)$row['biblio_id'];
+            $row['waiting_days'] = (int)$row['waiting_days'];
+            $items[] = $row;
+        }
+
+        $total = (int)$this->scalar("SELECT COUNT(*) AS total FROM reserve r WHERE $where", $params);
+
+        return [
+            'items' => $items,
+            'count' => count($items),
+            'total' => $total,
+            'status' => $status,
+            'limit' => $limit,
+            'offset' => $offset,
+        ];
+    }
+
+    /**
+     * The archive, not the live table.
+     *
+     * `loan.list --status=returned` reads `loan`, which is the *active* queue:
+     * once a row is moved or pruned, the history is gone from an agent's view.
+     * `loan_history` keeps title, dates and member name, and `doctor()` already
+     * insists the table exists — it just had no reader.
+     *
+     * @param string $memberId
+     * @param string $from     YYYY-MM-DD (loan_date)
+     * @param string $to       YYYY-MM-DD (loan_date)
+     * @param int    $limit
+     * @param int    $offset
+     * @return array
+     */
+    public function loanHistory(string $memberId = '', string $from = '', string $to = '', int $limit = 20, int $offset = 0): array
+    {
+        $limit = $this->normalizeLimit($limit);
+        $offset = max(0, $offset);
+        $from = $this->validDate($from, '', 'from');
+        $to = $this->validDate($to, '', 'to');
+
+        if ($from !== '' && $to !== '' && $to < $from) {
+            throw new CliAnythingException('INVALID_ARGUMENT', 'The "to" date must not be before "from".');
+        }
+
+        if (!$this->tableExists('loan_history')) {
+            throw new CliAnythingException('TABLE_MISSING', 'The table loan_history does not exist on this installation.');
+        }
+
+        $where = '1 = 1';
+        $params = [];
+
+        if (trim($memberId) !== '') {
+            $where .= ' AND member_id = ?';
+            $params[] = trim($memberId);
+        }
+
+        if ($from !== '') {
+            $where .= ' AND loan_date >= ?';
+            $params[] = $from;
+        }
+
+        if ($to !== '') {
+            $where .= ' AND loan_date <= ?';
+            $params[] = $to;
+        }
+
+        $sql = "SELECT loan_id, item_code, biblio_id, title, member_id, member_name,
+                       loan_date, due_date, return_date, renewed, is_lent, is_return
+                FROM loan_history
+                WHERE $where
+                ORDER BY loan_date DESC, loan_id DESC
+                LIMIT " . $limit . ' OFFSET ' . $offset;
+
+        $items = [];
+
+        foreach ($this->rows($sql, $params) as $row) {
+            $row['loan_id'] = (int)$row['loan_id'];
+            $row['biblio_id'] = (int)$row['biblio_id'];
+            $row['renewed'] = (int)$row['renewed'];
+            $items[] = $row;
+        }
+
+        $total = (int)$this->scalar("SELECT COUNT(*) AS total FROM loan_history WHERE $where", $params);
+
+        return [
+            'items' => $items,
+            'count' => count($items),
+            'total' => $total,
+            'member_id' => trim($memberId) === '' ? null : trim($memberId),
+            'from' => $from,
+            'to' => $to,
+            'limit' => $limit,
+            'offset' => $offset,
+        ];
+    }
+
+    /**
+     * Days the library is closed, for the range given.
+     *
+     * The loan due-date calculation already honours these (`getNextDateNotHoliday`),
+     * so an agent answering "are you open on the 17th" was the one place still
+     * guessing from a static FAQ line.
+     *
+     * @param string $from YYYY-MM-DD
+     * @param string $to   YYYY-MM-DD
+     * @return array
+     */
+    public function calendarList(string $from = '', string $to = ''): array
+    {
+        $from = $this->validDate($from, date('Y-m-d'), 'from');
+        $to = $this->validDate($to, $from, 'to');
+
+        if ($to < $from) {
+            throw new CliAnythingException('INVALID_ARGUMENT', 'The "to" date must not be before "from".');
+        }
+
+        $rows = $this->rows(
+            "SELECT holiday_id, holiday_dayname, holiday_date, description
+             FROM holiday
+             WHERE holiday_date BETWEEN ? AND ?
+             ORDER BY holiday_date ASC",
+            [$from, $to]
+        );
+
+        $days = [];
+
+        foreach ($rows as $row) {
+            $row['holiday_id'] = (int)$row['holiday_id'];
+            $days[] = $row;
+        }
+
+        return [
+            'from' => $from,
+            'to' => $to,
+            'closed_days' => $days,
+            'count' => count($days),
+        ];
+    }
+
     // -----------------------------------------------------------------
     // Read: circulation
     // -----------------------------------------------------------------
@@ -1119,12 +1548,14 @@ class CliAnything
      * @param string $status active|overdue|returned|all
      * @param string $memberId
      * @param int    $limit
+     * @param int    $offset skip this many rows; `total` says how many exist
      * @return array
      */
-    public function loanList(string $status = 'active', string $memberId = '', int $limit = 20): array
+    public function loanList(string $status = 'active', string $memberId = '', int $limit = 20, int $offset = 0): array
     {
         $status = strtolower(trim($status === '' ? 'active' : $status));
         $limit = $this->normalizeLimit($limit);
+        $offset = max(0, $offset);
 
         $conditions = [
             'active' => 'l.is_lent = 1 AND l.is_return = 0',
@@ -1153,7 +1584,7 @@ class CliAnything
                 LEFT JOIN biblio b ON b.biblio_id = i.biblio_id
                 WHERE $where
                 ORDER BY l.due_date ASC, l.loan_id ASC
-                LIMIT " . $limit;
+                LIMIT " . $limit . ' OFFSET ' . $offset;
 
         $items = [];
         foreach ($this->rows($sql, $params) as $row) {
@@ -1173,15 +1604,32 @@ class CliAnything
             'status' => $status,
             'member_id' => $memberId === '' ? null : $memberId,
             'limit' => $limit,
+            'offset' => $offset,
         ];
     }
 
     /**
+     * @param string $from YYYY-MM-DD; empty = today
+     * @param string $to   YYYY-MM-DD; empty = the same day as $from
      * @return array
      */
-    public function reportSummary(): array
+    public function reportSummary(string $from = '', string $to = ''): array
     {
+        // "How many loans last week" could not be asked before: every number
+        // was CURDATE() or an all-time total. With $from/$to the same block
+        // answers a range, and an empty range keeps the old behaviour exactly.
+        $from = $this->validDate($from, date('Y-m-d'), 'from');
+        $to = $this->validDate($to, $from, 'to');
+
+        if ($to < $from) {
+            throw new CliAnythingException('INVALID_ARGUMENT', 'The "to" date must not be before "from".');
+        }
+
+        $rangeWhere = ' DATE(loan_date) BETWEEN ? AND ? ';
+        $returnWhere = ' DATE(return_date) BETWEEN ? AND ? ';
+
         return [
+            'range' => ['from' => $from, 'to' => $to],
             'summary' => [
                 'collection' => [
                     'biblio' => $this->scalar('SELECT COUNT(*) AS total FROM biblio'),
@@ -1195,8 +1643,8 @@ class CliAnything
                     'expired' => $this->scalar('SELECT COUNT(*) AS total FROM member WHERE expire_date < CURDATE()'),
                 ],
                 'circulation' => [
-                    'loans_today' => $this->scalar('SELECT COUNT(*) AS total FROM loan WHERE DATE(loan_date) = CURDATE()'),
-                    'returns_today' => $this->scalar('SELECT COUNT(*) AS total FROM loan WHERE DATE(return_date) = CURDATE()'),
+                    'loans_today' => $this->scalar('SELECT COUNT(*) AS total FROM loan WHERE' . $rangeWhere, [$from, $to]),
+                    'returns_today' => $this->scalar('SELECT COUNT(*) AS total FROM loan WHERE' . $returnWhere, [$from, $to]),
                     'active' => $this->scalar('SELECT COUNT(*) AS total FROM loan WHERE is_lent = 1 AND is_return = 0'),
                     'overdue' => $this->scalar('SELECT COUNT(*) AS total FROM loan WHERE is_lent = 1 AND is_return = 0 AND due_date < CURDATE()'),
                 ],
@@ -1834,6 +2282,33 @@ class CliAnything
         }
 
         return $member;
+    }
+
+    /**
+     * Accept YYYY-MM-DD and nothing else: a typo must not silently become
+     * "today", because a report that quietly answers the wrong period is
+     * worse than one that refuses.
+     *
+     * @param string $value
+     * @param string $fallback
+     * @param string $label
+     * @return string
+     */
+    private function validDate(string $value, string $fallback, string $label): string
+    {
+        $value = trim($value);
+
+        if ($value === '') {
+            return $fallback;
+        }
+
+        $parsed = \DateTime::createFromFormat('!Y-m-d', $value);
+
+        if (!$parsed || $parsed->format('Y-m-d') !== $value) {
+            throw new CliAnythingException('INVALID_ARGUMENT', sprintf('Parameter "%s" must be a date in YYYY-MM-DD form.', $label));
+        }
+
+        return $value;
     }
 
     private function normalizeLimit(int $limit): int

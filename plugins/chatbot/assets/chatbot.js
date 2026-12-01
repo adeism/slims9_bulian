@@ -45,6 +45,12 @@
         var chipBar = root.querySelector('.chatbot__chips');
         var form = root.querySelector('.chatbot__form');
         var input = root.querySelector('.chatbot__input');
+        var maxLength = parseInt(root.getAttribute('data-maxlength'), 10);
+        var limit = isNaN(maxLength) ? 0 : maxLength;
+
+        if (input && limit > 0) {
+            input.setAttribute('maxlength', String(limit));
+        }
         var send = root.querySelector('.chatbot__send');
         var busy = false;
 
@@ -290,6 +296,50 @@
             });
         }
 
+        // A read can hang as easily as it can fail; without a deadline the
+        // input stays aria-busy forever and the send button never comes back.
+        var TIMEOUT_MS = 15000;
+
+        function isRead(payload) {
+            return !(payload && (payload.confirm || payload.feedback));
+        }
+
+        function post(body, timeoutMs) {
+            var controller = typeof AbortController === 'function' ? new AbortController() : null;
+            var options = {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRF-Token': csrf,
+                    'X-Requested-With': 'XMLHttpRequest'
+                },
+                body: JSON.stringify(body)
+            };
+
+            if (controller) {
+                options.signal = controller.signal;
+            }
+
+            var timer = controller ? window.setTimeout(function () {
+                controller.abort();
+            }, timeoutMs) : null;
+
+            return fetch(endpoint, options).then(function (response) {
+                if (timer) {
+                    window.clearTimeout(timer);
+                }
+
+                return response;
+            }, function (error) {
+                if (timer) {
+                    window.clearTimeout(timer);
+                }
+
+                throw error;
+            });
+        }
+
         function sendPayload(payload, label) {
             if (busy) {
                 return;
@@ -304,16 +354,22 @@
 
             var body = Object.assign({ csrf_token: csrf }, payload || {});
 
-            fetch(endpoint, {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-CSRF-Token': csrf,
-                    'X-Requested-With': 'XMLHttpRequest'
-                },
-                body: JSON.stringify(body)
-            }).then(readResponse).then(function (result) {
+            // One retry, and only for reads: repeating a confirmation could
+            // check the same item out twice when the first reply was lost.
+            var attempt = isRead(payload) ? 1 : 0;
+
+            function send() {
+                return post(body, TIMEOUT_MS).catch(function (error) {
+                    if (attempt > 0) {
+                        attempt--;
+                        return send();
+                    }
+
+                    throw error;
+                });
+            }
+
+            send().then(readResponse).then(function (result) {
                 bubble.remove();
 
                 var data = result.data || {};

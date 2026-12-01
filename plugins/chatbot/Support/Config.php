@@ -177,9 +177,16 @@ final class Config
                 'verify_tls' => true,
                 // A host outside the local network needs an explicit yes.
                 'allow_remote' => false,
+                // Names that are always reachable, even when they resolve to
+                // a private address (host.docker.internal, ollama.lan).
+                'allow_hosts' => [],
                 'max_calls_per_minute' => 6,
+                // A ceiling for the whole installation, not per visitor.
+                'max_calls_per_hour' => 60,
                 // Use the model only where the engine has no answer.
                 'use_for_answers' => true,
+                // Say plainly that the reply came from a model.
+                'label_replies' => true,
                 // Stop calling after this many failures in a row...
                 'circuit_failures' => 3,
                 // ...for this many seconds.
@@ -195,6 +202,10 @@ final class Config
                 'enabled' => false,
                 // Shared secret for the webhook (`X-Chatbot-Token`).
                 'token' => '',
+                // Meta app secret. When set, the raw body must carry a valid
+                // `X-Hub-Signature-256`; empty keeps the token-only mode used
+                // by local gateways.
+                'signature_secret' => '',
                 // WhatsApp Cloud API subscription token (GET verification).
                 'verify_token' => '',
                 // Explicit identity map. No phone number is matched
@@ -209,6 +220,12 @@ final class Config
                 'storage_dir' => '',
                 'confirm_words' => ['ya', 'yes', 'ok', 'oke', 'konfirmasi', 'confirm', '1'],
                 'cancel_words' => ['batal', 'cancel', 'tidak', 'no', '0'],
+                // Thumbs up/down without a button: a chat app only sends text,
+                // so "membantu"/"tidak membantu" marks the previous answer.
+                'feedback_words' => [
+                    'up' => ['membantu', 'berguna', 'bagus', 'helpful', 'thanks good'],
+                    'down' => ['tidak membantu', 'kurang membantu', 'tidak berguna', 'salah', 'not helpful'],
+                ],
             ],
         ];
     }
@@ -303,6 +320,13 @@ final class Config
         $llm['verify_tls'] = self::flag($llm, 'verify_tls', true, 'llm.verify_tls');
         $llm['allow_remote'] = self::flag($llm, 'allow_remote', false, 'llm.allow_remote');
         $llm['use_for_answers'] = self::flag($llm, 'use_for_answers', true, 'llm.use_for_answers');
+        $llm['label_replies'] = self::flag($llm, 'label_replies', true, 'llm.label_replies');
+
+        if (class_exists(Llm::class)) {
+            $llm['allow_hosts'] = Llm::allowList($llm['allow_hosts'] ?? []);
+        }
+        $llm['max_calls_per_minute'] = self::intIn($llm['max_calls_per_minute'] ?? 6, 1, 60, 6, 'llm.max_calls_per_minute');
+        $llm['max_calls_per_hour'] = self::intIn($llm['max_calls_per_hour'] ?? 60, 1, 3000, 60, 'llm.max_calls_per_hour');
         $llm['circuit_failures'] = self::intIn($llm['circuit_failures'] ?? 3, 1, 20, 3, 'llm.circuit_failures');
         $llm['circuit_cooldown'] = self::intIn($llm['circuit_cooldown'] ?? 300, 30, 3600, 300, 'llm.circuit_cooldown');
         $values['llm'] = $llm;
@@ -324,7 +348,7 @@ final class Config
             }
         }
 
-        foreach (['confirm_words', 'cancel_words'] as $key) {
+        foreach (['confirm_words', 'cancel_words', 'feedback_words'] as $key) {
             if (isset($channel[$key]) && !is_array($channel[$key])) {
                 $channel[$key] = $defaults['channel'][$key];
                 self::$repairs[] = 'channel.' . $key;

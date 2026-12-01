@@ -68,6 +68,30 @@ final class Channel
             return self::failure('UNAUTHORIZED', Lang::t($locale, 'channel_unauthorized'), 401);
         }
 
+        // Meta signs the raw body with the app secret; when the operator sets
+        // `signature_secret`, an unsigned request is refused before anything
+        // is parsed. Off by default: a local gateway that only knows the
+        // shared token keeps working.
+        $signature = self::signature($headers);
+
+        if (!self::signatureValid($signature, (string)($channelConfig['signature_secret'] ?? ''), (string)($payload['__raw'] ?? ''))) {
+            return self::failure('UNAUTHORIZED', Lang::t($locale, 'channel_unauthorized'), 401);
+        }
+
+        // Retries are normal: Meta redelivers until it gets a 200. A message
+        // already answered must not be answered twice (two checkouts), so the
+        // provider's message id, when present, is the dedupe key.
+        $dedupe = self::messageId($payload);
+
+        if ($dedupe !== '') {
+            $seen = new ChannelStore($channelConfig);
+            $key = self::dedupeKey($dedupe);
+
+            if (!$seen->markOnce($key, 600, $now)) {
+                return self::answer('guest', Lang::t($locale, 'channel_duplicate'), false, null);
+            }
+        }
+
         $message = self::normalize($payload);
 
         if ($message['text'] === '') {
@@ -85,7 +109,7 @@ final class Channel
                 return self::failure('RATE_LIMITED', Lang::t($locale, 'rate_limited'), 429);
             }
 
-            $engine = new Engine($actor, $config, $service, true);
+            $engine = new Engine($actor, $config, $service, true, $store);
             $response = null;
             $pending = false;
 
@@ -109,8 +133,33 @@ final class Channel
                 $store->takeAction($key, $now);
 
                 return self::answer($actor['role'], Lang::t($locale, 'channel_cancelled'), false, null);
+            } elseif (($verdict = self::feedbackWord($message['text'], $channelConfig)) !== '') {
+                // Text thumbs up/down: marks the previous answer, answers
+                // nothing. A channel has no buttons, and without this the
+                // feedback queue only ever hears from OPAC visitors.
+                $req = $store->lastReq($key, $now);
+                $log = new LogStore($config);
+
+                if ($req === '' || !$log->feedback($req, $verdict, [
+                    'surface' => (string)$message['channel'],
+                    'role' => (string)$actor['role'],
+                    'actor_id' => (string)($actor['member_id'] ?? ($actor['id'] ?? '')),
+                ])) {
+                    return self::answer($actor['role'], Lang::t($locale, 'feedback_invalid'), false, Intent::NONE);
+                }
+
+                return self::answer($actor['role'], Lang::t($locale, 'channel_feedback_thanks'), false, Intent::NONE);
             } else {
+                // Continuation: "yang kedua" / "lihat lainnya" only makes
+                // sense with the list the sender saw a moment ago.
+                $engine->seed($store->context($key, $now));
                 $response = $engine->handle($message['text']);
+
+                $context = $engine->context();
+
+                if (!empty($context)) {
+                    $store->putContext($key, $context, 900, $now);
+                }
 
                 if (!empty($response['pending']['action'])) {
                     $store->putAction($key, (array)$response['pending']['action'], (int)($config['confirm_ttl'] ?? 180), $now);
@@ -118,7 +167,11 @@ final class Channel
                 }
             }
 
-            self::logMessage($message, $actor, $config, $locale, $response, $pending, $committed, $started);
+            $req = self::logMessage($message, $actor, $config, $locale, $response, $pending, $committed, $started);
+
+            if ($req !== '') {
+                $store->putLastReq($key, $req, 900, $now);
+            }
 
             // A failed answer keeps its error code: the webhook caller (and
             // the log) can then tell "nothing found" from "the service is
@@ -158,11 +211,13 @@ final class Channel
         bool $pending,
         bool $committed,
         float $started
-    ) {
+    ): string {
         $intent = (string)($response['meta']['intent'] ?? Intent::NONE);
+        $req = LogStore::reqId();
 
         $log = new LogStore($config);
         $log->record([
+            'req' => $req,
             'surface' => substr((string)$message['channel'], 0, 20),
             'role' => (string)($response['role'] ?? $actor['role'] ?? 'guest'),
             'actor_id' => (string)($actor['member_id'] ?? ($actor['id'] ?? '')),
@@ -176,7 +231,43 @@ final class Channel
             'confirm' => $committed ? 'committed' : ($pending ? 'planned' : ''),
             'guard' => (string)($response['meta']['guard'] ?? ''),
             'err' => !empty($response['ok']) ? '' : (string)($response['error']['code'] ?? ''),
+            'tokens_in' => (int)($response['meta']['llm']['usage']['prompt_tokens'] ?? 0),
+            'tokens_out' => (int)($response['meta']['llm']['usage']['completion_tokens'] ?? 0),
         ]);
+
+        return $req;
+    }
+
+    /**
+     * Did this message read like a thumbs up/down?
+     *
+     * Only when the operator configured the words: someone asking "apakah
+     * ini membantu?" would otherwise mark the previous answer by accident,
+     * so the match is on the whole message, not a substring.
+     *
+     * @param string $text
+     * @param array  $channelConfig
+     * @return string up|down|''
+     */
+    private static function feedbackWord(string $text, array $channelConfig): string
+    {
+        $words = $channelConfig['feedback_words'] ?? [];
+
+        if (!is_array($words) || empty($words)) {
+            return '';
+        }
+
+        $clean = self::cleanWord($text);
+
+        foreach (['up', 'down'] as $verdict) {
+            $list = is_array($words[$verdict] ?? null) ? $words[$verdict] : [];
+
+            if (in_array($clean, self::words($list), true)) {
+                return $verdict;
+            }
+        }
+
+        return '';
     }
 
     /**
@@ -223,6 +314,102 @@ final class Channel
 
     /**
      * @param array  $headers
+     * @param string $expected
+     * @return bool
+     */
+    /**
+     * The raw-body signature header, lower-cased name lookup included.
+     *
+     * Meta sends `X-Hub-Signature-256: sha256=<hex>`; some gateways send
+     * `X-Chatbot-Signature` with the same layout.
+     *
+     * @param array $headers
+     * @return string
+     */
+    public static function signature(array $headers): string
+    {
+        foreach ($headers as $name => $value) {
+            $name = strtolower((string)$name);
+
+            if (in_array($name, ['x-hub-signature-256', 'x-chatbot-signature', 'x-signature'], true)) {
+                return trim((string)$value);
+            }
+        }
+
+        foreach (['HTTP_X_HUB_SIGNATURE_256', 'HTTP_X_CHATBOT_SIGNATURE'] as $serverKey) {
+            if (isset($_SERVER[$serverKey]) && $_SERVER[$serverKey] !== '') {
+                return trim((string)$_SERVER[$serverKey]);
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * @param string $header signature header as received
+     * @param string $secret configured secret; empty disables the check
+     * @param string $body   raw request body
+     * @return bool
+     */
+    public static function signatureValid(string $header, string $secret, string $body): bool
+    {
+        if ($secret === '') {
+            return true;
+        }
+
+        if ($header === '' || $body === '') {
+            return false;
+        }
+
+        $provided = $header;
+
+        if (stripos($provided, 'sha256=') === 0) {
+            $provided = substr($provided, 7);
+        }
+
+        $expected = hash_hmac('sha256', $body, $secret);
+
+        return hash_equals($expected, $provided);
+    }
+
+    /**
+     * Provider message id, when the payload carries one.
+     *
+     * @param array $payload
+     * @return string
+     */
+    public static function messageId(array $payload): string
+    {
+        $candidates = [
+            $payload['message_id'] ?? null,
+            $payload['messageId'] ?? null,
+            $payload['id'] ?? null,
+            $payload['message']['message_id'] ?? null,
+            $payload['entry'][0]['changes'][0]['value']['messages'][0]['id'] ?? null,
+        ];
+
+        foreach ($candidates as $candidate) {
+            $value = trim((string)$candidate);
+
+            if ($value !== '' && strlen($value) <= 120 && preg_match('/^[A-Za-z0-9._:\-]+$/', $value)) {
+                return $value;
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * @param string $messageId
+     * @return string
+     */
+    private static function dedupeKey(string $messageId): string
+    {
+        return 'id|' . substr(sha1($messageId), 0, 32);
+    }
+
+    /**
+     * @param array $headers
      * @param string $expected
      * @return bool
      */

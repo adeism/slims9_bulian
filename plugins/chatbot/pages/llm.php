@@ -15,6 +15,13 @@
 
 defined('INDEX_AUTH') or die('Direct access is not allowed');
 
+// The page arrives through admin/plugin_container.php, which only boots
+// sysconfig: the staff session is not started there. Without these two
+// includes Actor::fromAdmin() sees an empty $_SESSION and every guard below
+// refuses the page to a perfectly valid administrator.
+require SB . 'admin/default/session.inc.php';
+require SB . 'admin/default/session_check.inc.php';
+
 require_once __DIR__ . '/../bootstrap.php';
 
 use Chatbot\Admin;
@@ -69,6 +76,12 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['action'])) {
             'verify_tls' => isset($_POST['verify_tls']),
             'allow_remote' => isset($_POST['allow_remote']),
             'max_calls_per_minute' => (int)($_POST['max_calls_per_minute'] ?? 6),
+            'max_calls_per_hour' => (int)($_POST['max_calls_per_hour'] ?? 60),
+            'use_for_answers' => isset($_POST['use_for_answers']),
+            'circuit_failures' => (int)($_POST['circuit_failures'] ?? 3),
+            'circuit_cooldown' => (int)($_POST['circuit_cooldown'] ?? 300),
+            'allow_hosts' => Llm::allowList((string)($_POST['allow_hosts'] ?? '')),
+            'label_replies' => isset($_POST['label_replies']),
         ];
 
         if ($chatbotLlm->save($candidate, [
@@ -143,6 +156,18 @@ $chatbotProblems = $chatbotStatus['problems'];
                 <tr>
                     <th><?php echo $e(Lang::t($chatbotLocale, 'llm_model')); ?></th>
                     <td><code><?php echo $e($chatbotStatus['model'] !== '' ? $chatbotStatus['model'] : '—'); ?></code></td>
+                </tr>
+                <tr>
+                    <th><?php echo $e(Lang::t($chatbotLocale, 'llm_use_for_answers')); ?></th>
+                    <td><?php echo $chatbotStatus['use_for_answers'] ? '✓' : '—'; ?></td>
+                </tr>
+                <tr>
+                    <th><?php echo $e(Lang::t($chatbotLocale, 'llm_calls_per_minute')); ?></th>
+                    <td><?php echo (int)$chatbotStatus['max_calls_per_minute']; ?></td>
+                </tr>
+                <tr>
+                    <th><?php echo $e(Lang::t($chatbotLocale, 'llm_calls_per_hour')); ?></th>
+                    <td><?php echo (int)$chatbotStatus['max_calls_per_hour']; ?></td>
                 </tr>
                 <tr>
                     <th><?php echo $e(Lang::t($chatbotLocale, 'llm_key')); ?></th>
@@ -248,6 +273,18 @@ $chatbotProblems = $chatbotStatus['problems'];
                 <input type="number" name="temperature" min="0" max="2" step="0.1" value="<?php echo $e((string)$chatbotSettings['temperature']); ?>"></label>
             <label><?php echo $e(Lang::t($chatbotLocale, 'llm_calls_per_minute')); ?>
                 <input type="number" name="max_calls_per_minute" min="1" max="60" value="<?php echo (int)$chatbotSettings['max_calls_per_minute']; ?>"></label>
+            <label><?php echo $e(Lang::t($chatbotLocale, 'llm_calls_per_hour')); ?>
+                <input type="number" name="max_calls_per_hour" min="1" max="3000" value="<?php echo (int)$chatbotSettings['max_calls_per_hour']; ?>"></label>
+            <label><input type="checkbox" name="use_for_answers" value="1"<?php echo !empty($chatbotSettings['use_for_answers']) ? ' checked' : ''; ?>>
+                <?php echo $e(Lang::t($chatbotLocale, 'llm_use_for_answers')); ?></label>
+            <label><?php echo $e(Lang::t($chatbotLocale, 'llm_circuit_failures')); ?>
+                <input type="number" name="circuit_failures" min="1" max="20" value="<?php echo (int)$chatbotSettings['circuit_failures']; ?>"></label>
+            <label><?php echo $e(Lang::t($chatbotLocale, 'llm_circuit_cooldown')); ?>
+                <input type="number" name="circuit_cooldown" min="30" max="3600" value="<?php echo (int)$chatbotSettings['circuit_cooldown']; ?>"></label>
+            <label><?php echo $e(Lang::t($chatbotLocale, 'llm_allow_hosts')); ?>
+                <input type="text" name="allow_hosts" size="34" value="<?php echo $e(implode(', ', Llm::allowList($chatbotSettings['allow_hosts'] ?? []))); ?>"></label>
+            <label><input type="checkbox" name="label_replies" value="1"<?php echo !empty($chatbotSettings['label_replies']) ? ' checked' : ''; ?>>
+                <?php echo $e(Lang::t($chatbotLocale, 'llm_label_replies')); ?></label>
             <label><input type="checkbox" name="verify_tls" value="1"<?php echo $chatbotSettings['verify_tls'] ? ' checked' : ''; ?>>
                 <?php echo $e(Lang::t($chatbotLocale, 'llm_verify_tls')); ?></label>
             <label><input type="checkbox" name="allow_remote" value="1"<?php echo $chatbotSettings['allow_remote'] ? ' checked' : ''; ?>>

@@ -40,15 +40,34 @@ final class Engine
     /** @var bool hand the raw action to the caller instead of a browser token */
     private $stateless;
 
+    /** @var ChannelStore|null counter storage for the stateless surfaces */
+    private $channelStore;
+
     /** @var string the message being answered (shared with the model prompt) */
     private $lastMessage = '';
+
+    /**
+     * Last answer the follow-up can point back at: intent, the page it came
+     * from, the ids on that page and how many rows the query had in total.
+     * Ids only — never the question text, never patron data — so it stays
+     * safe to keep next to a session or a channel file.
+     *
+     * @var array
+     */
+    private $followUp = [];
+
+    /** Longest question the prompt keeps; the rest is cut and flagged. */
+    const PROMPT_MESSAGE_LIMIT = 500;
+
+    /** How many rows a catalogue page shows, and therefore how much "lihat lainnya" advances by. */
+    const PAGE_SIZE = 5;
 
     /**
      * @param array       $actor   from Actor::fromOpac()/fromAdmin()
      * @param array       $config  defaults to Config::all()
      * @param object|null $service anything with the CliAnything method set
      */
-    public function __construct(array $actor, array $config = [], $service = null, bool $stateless = false)
+    public function __construct(array $actor, array $config = [], $service = null, bool $stateless = false, ?ChannelStore $channelStore = null)
     {
         $this->actor = array_merge(Actor::anonymous(), $actor);
         $this->role = Intent::normaliseRole((string)$this->actor['role']);
@@ -57,6 +76,11 @@ final class Engine
         $this->service = $service;
         $this->ttl = max(30, min(900, (int)($this->config['confirm_ttl'] ?? 180)));
         $this->stateless = $stateless;
+
+        // A webhook has no session, so the per-session counter is empty on
+        // every request. The sender's store file is the only place a limit
+        // can live there; the caller already owns one and passes it in.
+        $this->channelStore = $channelStore;
     }
 
     /**
@@ -114,6 +138,45 @@ final class Engine
     }
 
     /**
+     * Seed the follow-up memory from a previous request (a channel passes
+     * its store here; the browser keeps it in the session).
+     *
+     * Only shape is trusted: ids are ints, offsets are bounded, the query
+     * is cut short, and anything else (a member id, a name) is dropped.
+     *
+     * @param array $context ids|offset|total|q|sort
+     * @return void
+     */
+    public function seed(array $context)
+    {
+        $ids = array_slice(array_values(array_filter(array_map('intval', (array)($context['ids'] ?? [])))), 0, 20);
+
+        if (empty($ids)) {
+            return;
+        }
+
+        $this->followUp = [
+            'intent' => Intent::BIBLIO_LIST,
+            'ids' => $ids,
+            'offset' => max(0, (int)($context['offset'] ?? 0)),
+            'total' => max(count($ids), (int)($context['total'] ?? count($ids))),
+            'q' => Str::slice((string)($context['q'] ?? ''), 0, 120),
+            'sort' => (string)($context['sort'] ?? 'relevance'),
+        ];
+    }
+
+    /**
+     * What the next message may point back at, for a caller that has
+     * somewhere to keep it. Empty when nothing listable was answered.
+     *
+     * @return array
+     */
+    public function context(): array
+    {
+        return $this->followUp;
+    }
+
+    /**
      * @return string
      */
     public function role(): string
@@ -151,6 +214,9 @@ final class Engine
 
             case Intent::WHOAMI:
                 return $this->whoami();
+
+            case Intent::FOLLOW_UP:
+                return $this->followUp((array)$intent['params']);
 
             case Intent::NONE:
                 return $this->notUnderstood();
@@ -265,15 +331,19 @@ final class Engine
      */
     private function modelAnswer(array &$meta): ?array
     {
-        $settings = isset($this->config['llm']) && is_array($this->config['llm']) ? $this->config['llm'] : [];
-        $enabled = !empty($settings['enabled'])
-            && (!array_key_exists('use_for_answers', $settings) || !empty($settings['use_for_answers']));
-
-        if (!$enabled || trim($this->lastMessage) === '') {
+        if (trim($this->lastMessage) === '') {
             return null;
         }
 
+        // One object decides whether the model is on: it merges the file the
+        // staff page writes over the config block. Reading `enabled` from the
+        // raw config first made the page switch a no-op.
         $llm = new Llm($this->config);
+        $settings = $llm->settings();
+
+        if (!$llm->enabled() || empty($settings['use_for_answers'])) {
+            return null;
+        }
 
         if (!$llm->configured() || !$llm->reachable()) {
             return null;
@@ -281,8 +351,16 @@ final class Engine
 
         $perMinute = max(1, (int)($settings['max_calls_per_minute'] ?? 6));
 
-        if (!RateLimit::hit(RateLimit::LLM, $perMinute, 60)) {
+        if (!$this->spendModelCall($perMinute)) {
             $meta['stage'] = 'llm-throttled';
+
+            return null;
+        }
+
+        $perHour = max(1, (int)($settings['max_calls_per_hour'] ?? 60));
+
+        if (!$this->spendModelCallPerHour($perHour)) {
+            $meta['stage'] = 'llm-budget';
 
             return null;
         }
@@ -296,7 +374,10 @@ final class Engine
             return null;
         }
 
-        $result = $llm->chat(Llm::prompt($this->lastMessage, $this->locale));
+        $asked = $this->lastMessage;
+        $truncated = Str::length($asked) > self::PROMPT_MESSAGE_LIMIT;
+
+        $result = $llm->chat(Llm::prompt($asked, $this->locale));
 
         if (empty($result['ok'])) {
             $code = (string)($result['error'] ?? 'UNKNOWN');
@@ -327,9 +408,146 @@ final class Engine
             'ms' => (int)($result['ms'] ?? 0),
         ];
 
+        // The provider reports tokens; the log keeps them so "how many did
+        // this month cost" has an answer instead of an estimate.
+        $usage = isset($result['usage']) && is_array($result['usage']) ? $result['usage'] : [];
+        $prompt = (int)($usage['prompt_tokens'] ?? 0);
+        $completion = (int)($usage['completion_tokens'] ?? 0);
+
+        if ($prompt > 0 || $completion > 0) {
+            $meta['llm']['usage'] = [
+                'prompt_tokens' => $prompt,
+                'completion_tokens' => $completion,
+                'total_tokens' => (int)($usage['total_tokens'] ?? ($prompt + $completion)),
+            ];
+        }
+
+        if ($truncated) {
+            // A long question reached the model cut short; say so in the log
+            // instead of silently answering a different question.
+            $meta['llm']['truncated'] = true;
+        }
+
+        $blocks = [];
+
+        // The visitor is told that this is an automatic answer, so a reply
+        // about opening hours or fines is not mistaken for staff policy.
+        if (!empty($this->config['llm']['label_replies'])) {
+            $blocks[] = $this->block('notice', [
+                'tone' => 'info',
+                'text' => Lang::t($this->locale, 'llm_reply_notice'),
+            ]);
+        }
+
         // respond() still screens this text with the answer guard, exactly
         // like every other reply.
-        return $this->plain($text, 'info', [], $meta);
+        return $this->plain($text, 'info', $blocks, $meta);
+    }
+
+    /**
+     * One model call, counted where the surface keeps its counters.
+     *
+     * A browser has a session, so the per-minute bucket is a session bucket.
+     * A webhook does not: writing to $_SESSION there creates a value that
+     * dies with the request and limits nothing. Its sender store does.
+     *
+     * @param int $limit
+     * @return bool
+     */
+    private function spendModelCall(int $limit): bool
+    {
+        if ($this->stateless) {
+            $store = $this->channelStore();
+
+            if (!is_null($store)) {
+                return $store->allow($this->actorKey(), 'llm', $limit, 60);
+            }
+        }
+
+        return RateLimit::hit(RateLimit::LLM, $limit, 60);
+    }
+
+    /**
+     * A ceiling for the whole installation, not per visitor: 100 sessions
+     * must not mean 100 times the bill. Shared by the web chat and every
+     * channel, stored next to the log.
+     *
+     * @param int $limit calls per hour
+     * @return bool
+     */
+    private function spendModelCallPerHour(int $limit): bool
+    {
+        $store = $this->channelStore();
+
+        if (!is_null($store)) {
+            return $store->allow('llm', 'global-hourly', $limit, 3600);
+        }
+
+        // Storage in the plugin's own directory: one file, however many
+        // senders or browsers there are. A site without the channel block
+        // enabled still gets the ceiling.
+        $dir = $this->logDir();
+
+        if (!LogStore::ensureDir($dir)) {
+            return true;
+        }
+
+        $path = rtrim($dir, '/\\') . DIRECTORY_SEPARATOR . 'llm-budget.json';
+        $handle = @fopen($path, 'c+b');
+
+        if (!is_resource($handle)) {
+            return true;
+        }
+
+        $allowed = true;
+
+        if (@flock($handle, LOCK_EX)) {
+            $raw = (string)stream_get_contents($handle);
+            $state = json_decode($raw, true);
+            $now = time();
+
+            if (!is_array($state) || (int)($state['start'] ?? 0) > $now || ($now - (int)($state['start'] ?? 0)) >= 3600) {
+                $state = ['start' => $now, 'count' => 0];
+            }
+
+            if ((int)($state['count'] ?? 0) >= $limit) {
+                $allowed = false;
+            } else {
+                $state['count'] = (int)($state['count'] ?? 0) + 1;
+            }
+
+            @ftruncate($handle, 0);
+            @rewind($handle);
+            @fwrite($handle, (string)json_encode($state));
+            @fflush($handle);
+            @flock($handle, LOCK_UN);
+        }
+
+        @fclose($handle);
+
+        return $allowed;
+    }
+
+    /**
+     * The sender store for a stateless surface, created on first use.
+     *
+     * @return ChannelStore|null
+     */
+    private function channelStore(): ?ChannelStore
+    {
+        if (!is_null($this->channelStore)) {
+            return $this->channelStore;
+        }
+
+        $channel = Channel::config($this->config);
+
+        if (empty($channel['enabled'])) {
+            return null;
+        }
+
+        $this->channelStore = new ChannelStore($channel);
+
+        return $this->channelStore;
     }
 
     /**
@@ -596,6 +814,23 @@ final class Engine
 
         $blocks[] = ['type' => 'list', 'items' => $items];
 
+        $offset = (int)($data['offset'] ?? $params['offset'] ?? 0);
+        $pageTotal = (int)($data['total'] ?? count($rows));
+        $this->rememberPage($rows, $offset, $pageTotal, $query, $sort);
+
+        // "5 of 39": a visitor who cannot see that there are more, never asks
+        // for more. The chip carries the same message the CLI uses.
+        $more = ($offset + count($rows)) < $pageTotal;
+
+        if ($more) {
+            $blocks[] = ['type' => 'notice', 'tone' => 'info', 'text' => Lang::t($this->locale, 'follow_more_hint')];
+            $meta['more'] = [
+                'offset' => $offset + count($rows),
+                'total' => $pageTotal,
+                'label' => Lang::t($this->locale, 'follow_more_label'),
+            ];
+        }
+
         if ($query === '') {
             $text = Lang::t($this->locale, $sort === 'popular' ? 'biblio_header_popular' : 'biblio_header_empty');
         } else {
@@ -614,7 +849,14 @@ final class Engine
             }
         }
 
-        return $this->respond($text, $blocks, $meta);
+        $response = $this->respond($text, $blocks, $meta);
+
+        if ($more) {
+            // chips are plain strings on the wire; the label is the message.
+            $response['suggestions'][] = Lang::t($this->locale, 'follow_more_label');
+        }
+
+        return $response;
     }
 
     /**
@@ -1246,6 +1488,151 @@ final class Engine
      * @param bool   $commit
      * @return array{ok:bool,data?:array,error?:array}
      */
+    /**
+     * Answer a pointer into the previous reply.
+     *
+     * There is no new query: either a row already on screen is opened by id,
+     * or the same catalogue query is asked for the next page. The memory is
+     * per Engine instance (one HTTP request, one channel message); the caller
+     * that wants it across requests passes the array back in — see
+     * `context()`. Ids only, so nothing here needs masking.
+     *
+     * @param array $params pick|more|page
+     * @return array
+     */
+    private function followUp(array $params): array
+    {
+        $memory = $this->followUp;
+
+        if (empty($memory) || empty($memory['ids'])) {
+            return $this->plain(Lang::t($this->locale, 'follow_nothing'), 'info');
+        }
+
+        $ids = array_values(array_map('intval', (array)$memory['ids']));
+        $count = count($ids);
+
+        if (!empty($params['more'])) {
+            $offset = (int)($memory['offset'] ?? 0) + $count;
+
+            if ($offset >= (int)($memory['total'] ?? 0)) {
+                return $this->plain(Lang::t($this->locale, 'follow_no_more'), 'info', [], [
+                    'intent' => Intent::FOLLOW_UP,
+                    'stage' => 'follow-exhausted',
+                ]);
+            }
+
+            if (isset($params['page'])) {
+                $offset = max(0, (int)$params['page']) * max(1, $count);
+            }
+
+            return $this->cataloguePage($offset);
+        }
+
+        $pick = (int)($params['pick'] ?? 0);
+
+        if ($pick < 1 || $pick > $count) {
+            return $this->plain(Lang::t($this->locale, 'follow_out_of_range', [
+                'count' => $count,
+            ]), 'info', [], [
+                'intent' => Intent::FOLLOW_UP,
+                'stage' => 'follow-out-of-range',
+            ]);
+        }
+
+        $id = $ids[$pick - 1];
+
+        try {
+            $service = $this->service();
+            $data = $service->biblioGet($id);
+        } catch (\Throwable $error) {
+            return $this->plain(Lang::t($this->locale, 'error_generic'), 'warn', [], [
+                'intent' => Intent::FOLLOW_UP,
+                'stage' => 'follow-error',
+            ]);
+        }
+
+        // The list said "3 of 4 available"; the detail is the same record,
+        // and the memory stays put so "lihat lainnya" still works afterwards.
+        return $this->renderBiblioDetail($data, [
+            'intent' => Intent::FOLLOW_UP,
+            'stage' => 'follow-pick',
+            'confidence' => 0.9,
+        ]);
+    }
+
+    /**
+     * The same catalogue query as last time, one page further on.
+     *
+     * @param int $offset
+     * @return array
+     */
+    private function cataloguePage(int $offset): array
+    {
+        $memory = $this->followUp;
+        $query = (string)($memory['q'] ?? '');
+        $sort = (string)($memory['sort'] ?? 'relevance');
+
+        try {
+            $service = $this->service();
+            $data = $service->biblioList(
+                $query,
+                self::PAGE_SIZE,
+                max(0, $offset),
+                $sort,
+                $this->role === Policy::STAFF
+            );
+        } catch (\Throwable $error) {
+            return $this->plain(Lang::t($this->locale, 'error_generic'), 'warn', [], [
+                'intent' => Intent::FOLLOW_UP,
+                'stage' => 'follow-error',
+            ]);
+        }
+
+        return $this->renderBiblioList($data, ['q' => $query, 'sort' => $sort], [
+            'intent' => Intent::FOLLOW_UP,
+            'stage' => 'follow-more',
+            'confidence' => 0.85,
+        ]);
+    }
+
+    /**
+     * Remember what is on screen now, so "yang kedua" and "lihat lainnya"
+     * have something to point at.
+     *
+     * The search string is kept because "show more" has to re-run the same
+     * query (see docs/plans/chatbot-cli-completeness.md C2); it is cut to
+     * 120 characters and lives for 15 minutes next to the pending action,
+     * in the same deny-all directory. No member id, no role, no answer text.
+     *
+     * @param array $rows
+     * @param int   $offset
+     * @param int   $total
+     * @param string $query
+     * @param string $sort
+     * @return void
+     */
+    private function rememberPage(array $rows, int $offset, int $total, string $query = '', string $sort = 'relevance')
+    {
+        $ids = [];
+
+        foreach ($rows as $row) {
+            $id = (int)($row['biblio_id'] ?? 0);
+
+            if ($id > 0) {
+                $ids[] = $id;
+            }
+        }
+
+        $this->followUp = [
+            'intent' => Intent::BIBLIO_LIST,
+            'ids' => $ids,
+            'offset' => max(0, $offset),
+            'total' => max(count($ids), $total),
+            'q' => Str::slice($query, 0, 120),
+            'sort' => $sort,
+        ];
+    }
+
     private function runIntent(string $name, array $params, bool $commit): array
     {
         try {

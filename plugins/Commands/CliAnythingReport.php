@@ -13,14 +13,17 @@ use Commands\Support\CliAnythingCommand;
 
 class CliAnythingReport extends CliAnythingCommand
 {
-    protected string $signature = 'clianything:report {--json}';
+    protected string $signature = 'clianything:report {--from=} {--to=} {--json}';
 
-    protected string $description = 'Collection, membership, circulation and fines summary';
+    protected string $description = 'Collection, membership, circulation and fines summary (--from/--to for a range)';
 
     protected function handle()
     {
         try {
-            return $this->respond('report.summary', $this->service()->reportSummary());
+            return $this->respond('report.summary', $this->service()->reportSummary(
+                (string)$this->option('from'),
+                (string)$this->option('to')
+            ));
         } catch (\Throwable $error) {
             return $this->fail($error);
         }

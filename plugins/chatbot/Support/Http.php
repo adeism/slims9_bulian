@@ -142,9 +142,17 @@ final class Http
         $started = microtime(true);
         $req = LogStore::reqId();
 
+        // Continuation across requests: the browser has a session, so the
+        // pointer to the last list lives there (ids and offsets only).
         $engine = new Engine($actor, $config, $service);
+        $engine->seed(self::context());
+
         $response = $engine->handle($message, $confirm);
         $response['surface'] = $surface;
+
+        if (empty($confirm)) {
+            self::rememberContext($engine->context());
+        }
 
         $intent = (string)($response['meta']['intent'] ?? Intent::NONE);
         $confirmState = '';
@@ -171,11 +179,54 @@ final class Http
             'confirm' => $confirmState,
             'guard' => (string)($response['meta']['guard'] ?? ''),
             'err' => $response['ok'] ? '' : (string)($response['error']['code'] ?? ''),
+            'tokens_in' => (int)($response['meta']['llm']['usage']['prompt_tokens'] ?? 0),
+            'tokens_out' => (int)($response['meta']['llm']['usage']['completion_tokens'] ?? 0),
         ]);
 
         $response['meta']['request'] = $req;
 
         return $response;
+    }
+
+    /**
+     * The follow-up pointer kept in the session, if any.
+     *
+     * @return array
+     */
+    private static function context(): array
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            return [];
+        }
+
+        $context = isset($_SESSION['chatbot_context']) ? $_SESSION['chatbot_context'] : null;
+
+        return is_array($context) ? $context : [];
+    }
+
+    /**
+     * @param array $context
+     * @return void
+     */
+    private static function rememberContext(array $context)
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            return;
+        }
+
+        if (empty($context['ids'])) {
+            unset($_SESSION['chatbot_context']);
+
+            return;
+        }
+
+        $_SESSION['chatbot_context'] = [
+            'ids' => array_slice(array_map('intval', (array)$context['ids']), 0, 20),
+            'offset' => max(0, (int)($context['offset'] ?? 0)),
+            'total' => max(0, (int)($context['total'] ?? 0)),
+            'q' => (string)($context['q'] ?? ''),
+            'sort' => (string)($context['sort'] ?? 'relevance'),
+        ];
     }
 
     /**

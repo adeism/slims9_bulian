@@ -20,7 +20,7 @@ dicatat di bawah.
 | 4 — pengukuran | selesai | `tests/corpus.php` (124 kalimat, 63 di antaranya non-FAQ), `Support/Evaluation.php`, `Commands/ChatbotEval.php` |
 | 5 — uji lapangan | selesai kecuali e2e berdata | papan angka mingguan (`p50`/`p95`, guard hits, 10 tak terjawab teratas) selesai; `Commands/ChatbotE2e.php` tersedia tetapi belum dijalankan terhadap DB sungguhan |
 
-Tes offline naik dari **111 menjadi 185 asersi**. Korpus berisi **124
+Tes offline: dari 111 menjadi 232 asersi (lihat `chatbot:selftest`). Korpus berisi **124
 kalimat**: 61 mengharapkan jawaban FAQ (Indonesia dan Inggris) dan 63 menuntut
 mesin *tidak* menjawabnya lewat FAQ (pencarian, data anggota, sapaan, atau
 "tidak ada jawaban"). Akurasi 1.0, toleransi salah ketik 0.964 pada 168 varian,

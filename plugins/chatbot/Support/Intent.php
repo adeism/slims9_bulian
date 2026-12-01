@@ -44,6 +44,13 @@ final class Intent
     const MY_EXTEND = 'my.extend';
 
     /**
+     * A pointer into the previous answer rather than a fresh question:
+     * `pick` is the 1-based row on screen, `more` asks for the next page.
+     * Rendered by Engine against its own `followUp` memory.
+     */
+    const FOLLOW_UP = 'follow.up';
+
+    /**
      * Resolve one message.
      *
      * @param string $message raw user text
@@ -70,6 +77,16 @@ final class Intent
 
         $self = self::isSelfReference($text);
         $role = self::normaliseRole($role);
+
+        // ---- follow-ups ("yang kedua", "lihat lainnya") -------------------
+        // Answered before every keyword rule: "ada yang lain?" contains no
+        // keyword today, but "yang kedua dari hasil cari buku" does, and the
+        // ordinal is what the user means.
+        $follow = self::followUp($text);
+
+        if (!is_null($follow)) {
+            return $follow;
+        }
 
         // ---- small talk -------------------------------------------------
         if (preg_match('/^(halo|hallo|hai|hi|hey|hello|selamat (pagi|siang|sore|malam)|assalamualaikum|salam)\b/u', $text)) {
@@ -287,6 +304,77 @@ final class Intent
         $text = preg_replace('/\s+/u', ' ', (string)$text);
 
         return trim((string)$text);
+    }
+
+    /**
+     * @param string $name
+     * @param array  $params
+     * @param float  $confidence
+     * @param string $matched
+     * @return array
+     */
+    /**
+     * "yang kedua", "nomor 3", "lihat lainnya", "halaman berikutnya".
+     *
+     * Only the pointer is extracted here; whether there is anything to point
+     * at is the Engine's business (it owns the memory). A bare number or a
+     * bare "yang kedua" is left alone when it looks like a search query, so
+     * the fallback catalogue search still works as before.
+     *
+     * @param string $text normalised message
+     * @return array|null
+     */
+    public static function followUp(string $text)
+    {
+        $more = '/^(lihat|tampilkan|ada)?\s*(yang )?(lain(nya)?|lagi|selanjutnya|berikutnya|next|lain)\s*(lagi|nya)?\s*[?!.]*$/u';
+
+        if (preg_match($more, $text)
+            || preg_match('/\b(halaman|page)\s*(berikut(nya)?|selanjutnya|next|\d+)\b/u', $text)
+            || preg_match('/\b(more results?|show more|next page)\b/u', $text)
+            || preg_match('/^(lagi|next)\s*[?!.]*$/u', $text)) {
+            $params = ['more' => true];
+
+            // Only an explicit number overrides the sequence: "lihat
+            // lainnya" means "the page after the one I saw", not page 1.
+            if (preg_match('/\b(?:halaman|page)\s*(\d{1,3})\b/u', $text, $m)) {
+                $params['page'] = max(1, (int)$m[1]) - 1;
+            }
+
+            return self::result(self::FOLLOW_UP, $params, 0.75, 'follow-more');
+        }
+
+        $words = [
+            'pertama' => 1, 'kesatu' => 1, 'first' => 1,
+            'kedua' => 2, 'second' => 2,
+            'ketiga' => 3, 'third' => 3,
+            'keempat' => 4, 'fourth' => 4,
+            'kelima' => 5, 'fifth' => 5,
+        ];
+
+        $pick = null;
+        $list = implode('|', array_keys($words));
+
+        // The whole message is the pointer: "yang kedua", "nomor 3",
+        // "pilihan kelima".
+        if (preg_match('/^(yang|nomor|no\.?|pilihan|hasil)?\s*(' . $list . '|\d{1,2})\s*(itu|tadi|tersebut)?\s*[?!.]*$/u', $text, $m)) {
+            $pick = isset($words[$m[2]]) ? $words[$m[2]] : (int)$m[2];
+        }
+
+        // An ordinal glued to "yang/nomor" inside a longer sentence is still
+        // a pointer ("buku yang kedua", "detail nomor 3"); a bare "buku
+        // kedua" is a title and stays a search.
+        if (is_null($pick)
+            && preg_match('/\b(yang|nomor|no\.?)\s*(' . $list . '|\d{1,2})\b/u', $text, $m)
+            && !preg_match('/\b(cari|carikan|temukan|search|find)\b/u', $text)) {
+            $second = $m[2];
+            $pick = isset($words[$second]) ? $words[$second] : (int)$second;
+        }
+
+        if (!is_null($pick) && $pick > 0) {
+            return self::result(self::FOLLOW_UP, ['pick' => $pick], 0.7, 'follow-pick');
+        }
+
+        return null;
     }
 
     /**

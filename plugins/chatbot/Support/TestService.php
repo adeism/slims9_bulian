@@ -82,6 +82,24 @@ final class TestService
 
         $this->calls[] = ['biblio.list', [$q, $limit, $offset, $sort, $includeHidden, $options]];
 
+        // A long result list: the follow-up tests page through it, and the
+        // "more" chip must be offered for anything past the first page.
+        if (trim($q) === 'panjang') {
+            $all = [];
+            for ($i = 1; $i <= 12; $i++) {
+                $all[] = $this->row(200 + $i, 'Judul Panjang ' . $i, 'Penulis ' . $i, '200' . ($i % 10), '000.0 PEN p', 1, 0, 0);
+            }
+
+            return [
+                'items' => array_slice($all, $offset, $limit),
+                'count' => count(array_slice($all, $offset, $limit)),
+                'total' => 12,
+                'limit' => $limit,
+                'offset' => $offset,
+                'query' => $q, 'tokens' => [trim($q)], 'sort' => $sort, 'stage' => 'exact', 'suggestions' => [],
+            ];
+        }
+
         if (trim($q) === 'zzz' || in_array(trim($q), $this->emptyQueries, true)) {
             return [
                 'items' => [], 'count' => 0, 'total' => 0, 'limit' => $limit, 'offset' => 0,
@@ -185,6 +203,24 @@ final class TestService
     public function biblioGet(int $biblioId): array
     {
         $this->calls[] = ['biblio.get', [$biblioId]];
+
+        // Rows the paging fixtures show can also be opened, so "the third
+        // one" has somewhere to land.
+        if ($biblioId > 200) {
+            return [
+                'biblio' => [
+                    'biblio_id' => $biblioId,
+                    'title' => 'Judul Panjang ' . ($biblioId - 200),
+                    'isbn_issn' => '9786020000' . $biblioId,
+                    'call_number' => '000.0 PEN p',
+                    'publish_year' => '2019',
+                    'publisher_name' => 'Pustaka Nusantara',
+                ],
+                'authors' => [['author_id' => 1, 'author_name' => 'Penulis ' . ($biblioId - 200), 'level' => 1]],
+                'topics' => [],
+                'items' => [],
+            ];
+        }
 
         if ($biblioId !== 12) {
             throw new \RuntimeException('Bibliography #' . $biblioId . ' not found.');

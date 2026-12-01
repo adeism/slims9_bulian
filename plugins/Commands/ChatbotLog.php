@@ -9,6 +9,8 @@
  *   php index.php chatbot:log
  *   php index.php chatbot:log --days=7 --unanswered
  *   php index.php chatbot:log --q=jam --limit=20
+ *   php index.php chatbot:log --stage=llm --surface=whatsapp
+ *   php index.php chatbot:log --days=30 --csv=/tmp/chat.csv
  *   php index.php chatbot:log --prune
  *   php index.php chatbot:log --json
  *
@@ -27,7 +29,7 @@ use Commands\Support\CliAnythingCommand;
 
 class ChatbotLog extends CliAnythingCommand
 {
-    protected string $signature = 'chatbot:log {--days=7} {--unanswered} {--feedback=} {--q=} {--limit=50} {--prune} {--json}';
+    protected string $signature = 'chatbot:log {--days=7} {--unanswered} {--feedback=} {--stage=} {--surface=} {--role=} {--q=} {--limit=50} {--csv=} {--prune} {--json}';
 
     protected string $description = 'Review the chatbot conversation log (questions, misses, feedback)';
 
@@ -76,7 +78,17 @@ class ChatbotLog extends CliAnythingCommand
             $filters['q'] = trim((string)$this->option('q'));
         }
 
-        $summary = $log->summary(['since' => $filters['since']]);
+        // "Which WhatsApp questions failed to reach the model?" was two
+        // greps over the JSON files before; the log already knows.
+        foreach (['stage', 'surface', 'role'] as $key) {
+            $value = trim((string)$this->option($key));
+
+            if ($value !== '') {
+                $filters[$key] = $value;
+            }
+        }
+
+        $summary = $log->summary(array_intersect_key($filters, array_flip(['since', 'until', 'stage', 'surface', 'role'])));
         $rows = $log->records($filters);
 
         if ($this->wantsJson()) {
@@ -91,6 +103,20 @@ class ChatbotLog extends CliAnythingCommand
             return 0;
         }
 
+        $csv = trim((string)$this->option('csv'));
+
+        if ($csv !== '') {
+            $written = $this->writeCsv($csv, $rows);
+
+            if ($written === false) {
+                $this->error('Could not write ' . $csv);
+
+                return 1;
+            }
+
+            $this->success(sprintf('Wrote %d row(s) to %s', $written, $csv));
+        }
+
         $this->info('Log directory: ' . $log->directory());
         $this->info(sprintf(
             'Last %d day(s): %s, %s, %s, %s',
@@ -100,6 +126,15 @@ class ChatbotLog extends CliAnythingCommand
             Lang::t($locale, 'history_unanswered', ['count' => $summary['unanswered']]),
             Lang::t($locale, 'history_latency', ['p50' => $summary['p50_ms'], 'p95' => $summary['p95_ms']])
         ));
+
+        if (!empty($summary['tokens_total'])) {
+            $this->info(sprintf(
+                'Model tokens: %s in, %s out (%s per answer, high bound estimate)',
+                number_format((int)$summary['tokens_in']),
+                number_format((int)$summary['tokens_out']),
+                number_format((int)$summary['tokens_avg'])
+            ));
+        }
         $this->newLine();
 
         if (!empty($summary['top_unanswered'])) {
@@ -135,5 +170,45 @@ class ChatbotLog extends CliAnythingCommand
         $this->table(['Time', 'Surface', 'Role', 'Intent', 'FAQ', 'Feedback', 'Question'], $table);
 
         return 0;
+    }
+
+    /**
+     * Spreadsheet copy of exactly the rows on screen.
+     *
+     * Written with fputcsv and its explicit escape argument: the default
+     * backslash escape corrupts fields that end in one, and PHP 8.4 deprecates
+     * relying on it.
+     *
+     * @param string $path
+     * @param array  $rows
+     * @return int|false rows written
+     */
+    private function writeCsv(string $path, array $rows)
+    {
+        $handle = @fopen($path, 'wb');
+
+        if ($handle === false) {
+            return false;
+        }
+
+        $columns = ['ts', 'req', 'surface', 'role', 'intent', 'faq_id', 'stage', 'feedback', 'ms', 'q'];
+        fputcsv($handle, $columns, ',', '"', '');
+
+        $written = 0;
+
+        foreach ($rows as $row) {
+            $line = [];
+
+            foreach ($columns as $column) {
+                $line[] = (string)($row[$column] ?? '');
+            }
+
+            fputcsv($handle, $line, ',', '"', '');
+            $written++;
+        }
+
+        fclose($handle);
+
+        return $written;
     }
 }

@@ -20,6 +20,7 @@
 namespace Commands;
 
 use Chatbot\Config;
+use Chatbot\Lang;
 use Chatbot\Llm;
 use Commands\Support\CliAnythingCommand;
 
@@ -92,6 +93,10 @@ class ChatbotLlm extends CliAnythingCommand
             ['Max tokens', (string)$status['max_tokens']],
             ['Temperature', (string)$status['temperature']],
             ['TLS verify', $status['verify_tls'] ? 'on' : 'off'],
+            ['Answers', $status['use_for_answers'] ? 'where the engine has none' : 'never (testing only)'],
+            ['Calls / minute', (string)$status['max_calls_per_minute']],
+            ['Calls / hour', (string)$status['max_calls_per_hour']],
+            ['Breaker', $status['circuit_failures'] . ' failures, ' . $status['circuit_cooldown'] . 's'],
         ]);
 
         if ($status['problems'] !== []) {

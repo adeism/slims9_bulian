@@ -34,6 +34,128 @@ class CliAnythingHttp
     }
 
     /**
+     * Machine-readable description of the bridge, for harnesses that would
+     * otherwise scrape this file.
+     *
+     * Not a full OpenAPI document: the surface is a flat list of GET reads
+     * plus three POST writes, and every write takes the same `commit` flag.
+     * What a client needs is the endpoint, its parameters, and whether a
+     * write gate applies.
+     *
+     * @return array
+     */
+    public static function schema(): array
+    {
+        $limit = ['type' => 'integer', 'default' => 20, 'minimum' => 1, 'maximum' => 100];
+
+        return [
+            'name' => 'cli-anything-slims',
+            'schema' => CliAnything::SCHEMA_VERSION,
+            'auth' => [
+                'header' => 'X-CLI-Anything-Token',
+                'alternative' => 'Authorization: Bearer <token>',
+            ],
+            'limits' => [
+                'max_body_bytes' => BridgeGuard::MAX_BODY,
+                'requests_per_minute' => BridgeGuard::RATE_LIMIT,
+            ],
+            'envelope' => ['ok', 'schema', 'command', 'data', 'meta'],
+            'endpoints' => [
+                ['method' => 'GET', 'path' => '/status', 'action' => 'doctor', 'params' => []],
+                ['method' => 'GET', 'path' => '/schema', 'action' => 'schema', 'params' => []],
+                ['method' => 'GET', 'path' => '/biblio', 'action' => 'biblio.list', 'params' => [
+                    'q' => ['type' => 'string'],
+                    'sort' => ['type' => 'string', 'enum' => ['relevance', 'popular', 'newest', 'title']],
+                    'include_hidden' => ['type' => 'boolean', 'default' => false],
+                    'limit' => $limit,
+                    'offset' => ['type' => 'integer', 'default' => 0],
+                ]],
+                ['method' => 'GET', 'path' => '/biblio/{id}', 'action' => 'biblio.get', 'params' => [
+                    'id' => ['type' => 'integer', 'required' => true],
+                ]],
+                ['method' => 'GET', 'path' => '/item/{code}', 'action' => 'item.get', 'params' => [
+                    'code' => ['type' => 'string', 'required' => true],
+                ]],
+                ['method' => 'GET', 'path' => '/member/{id}', 'action' => 'member.get', 'params' => [
+                    'id' => ['type' => 'string', 'required' => true],
+                    'reveal' => ['type' => 'boolean', 'default' => false],
+                ]],
+                ['method' => 'GET', 'path' => '/member', 'action' => 'member.list', 'params' => [
+                    'status' => ['type' => 'string', 'enum' => ['active', 'expired', 'pending', 'all']],
+                    'q' => ['type' => 'string'],
+                    'limit' => $limit,
+                    'offset' => ['type' => 'integer', 'default' => 0],
+                ]],
+                ['method' => 'GET', 'path' => '/loan', 'action' => 'loan.list', 'params' => [
+                    'status' => ['type' => 'string', 'enum' => ['active', 'overdue', 'returned', 'all']],
+                    'member' => ['type' => 'string'],
+                    'limit' => $limit,
+                    'offset' => ['type' => 'integer', 'default' => 0],
+                ]],
+                ['method' => 'GET', 'path' => '/loan/history', 'action' => 'loan.history', 'params' => [
+                    'member' => ['type' => 'string'],
+                    'from' => ['type' => 'string', 'format' => 'date'],
+                    'to' => ['type' => 'string', 'format' => 'date'],
+                    'limit' => $limit,
+                    'offset' => ['type' => 'integer', 'default' => 0],
+                ]],
+                ['method' => 'GET', 'path' => '/reserve', 'action' => 'reserve.list', 'params' => [
+                    'status' => ['type' => 'string', 'enum' => ['active', 'recent', 'expired', 'all']],
+                    'member' => ['type' => 'string'],
+                    'biblio' => ['type' => 'integer'],
+                    'item' => ['type' => 'string'],
+                    'limit' => $limit,
+                    'offset' => ['type' => 'integer', 'default' => 0],
+                ]],
+                ['method' => 'GET', 'path' => '/fines', 'action' => 'fines.list', 'params' => [
+                    'member' => ['type' => 'string'],
+                    'from' => ['type' => 'string', 'format' => 'date'],
+                    'to' => ['type' => 'string', 'format' => 'date'],
+                    'limit' => $limit,
+                    'offset' => ['type' => 'integer', 'default' => 0],
+                ]],
+                ['method' => 'GET', 'path' => '/calendar', 'action' => 'calendar.list', 'params' => [
+                    'from' => ['type' => 'string', 'format' => 'date'],
+                    'to' => ['type' => 'string', 'format' => 'date'],
+                ]],
+                ['method' => 'GET', 'path' => '/report/summary', 'action' => 'report.summary', 'params' => [
+                    'from' => ['type' => 'string', 'format' => 'date'],
+                    'to' => ['type' => 'string', 'format' => 'date'],
+                ]],
+                ['method' => 'POST', 'path' => '/loan/checkout', 'action' => 'loan.checkout', 'gate' => 'allow_write+allow_bulk', 'params' => [
+                    'member' => ['type' => 'string', 'required' => true],
+                    'items' => ['type' => 'string', 'required' => true, 'note' => 'comma separated item codes'],
+                    'commit' => ['type' => 'boolean', 'default' => false],
+                ]],
+                ['method' => 'POST', 'path' => '/loan/checkin', 'action' => 'loan.checkin', 'gate' => 'allow_write', 'params' => [
+                    'loanid' => ['type' => 'integer'],
+                    'item' => ['type' => 'string'],
+                    'commit' => ['type' => 'boolean', 'default' => false],
+                ]],
+                ['method' => 'POST', 'path' => '/loan/extend', 'action' => 'loan.extend', 'gate' => 'allow_write', 'params' => [
+                    'loanid' => ['type' => 'integer'],
+                    'item' => ['type' => 'string'],
+                    'commit' => ['type' => 'boolean', 'default' => false],
+                ]],
+            ],
+            'errors' => [
+                'UNAUTHORIZED' => 401,
+                'WRITE_DISABLED' => 403,
+                'BULK_DISABLED' => 403,
+                'PII_REVEAL_DISABLED' => 403,
+                'BIBLIO_NOT_FOUND' => 404,
+                'ITEM_NOT_FOUND' => 404,
+                'MEMBER_NOT_FOUND' => 404,
+                'UNKNOWN_ENDPOINT' => 404,
+                'INVALID_ARGUMENT' => 400,
+                'PAYLOAD_TOO_LARGE' => 413,
+                'RATE_LIMITED' => 429,
+                'TABLE_MISSING' => 503,
+            ],
+        ];
+    }
+
+    /**
      * Dispatch one endpoint and emit a JSON envelope.
      *
      * @param string $action e.g. biblio.list
@@ -42,27 +164,84 @@ class CliAnythingHttp
      */
     public function dispatch(string $action, array $routeParams = [])
     {
+        // Outside the try only what cannot throw: the guard needs the
+        // service's `rate_file` option, and instantiating the service can
+        // fail on a broken database — inside, because the contract says a
+        // broken database still answers with a JSON envelope.
+        $guard = null;
+        $this->service = null;
+
         try {
             $this->service = CliAnything::instance();
+            $guard = new BridgeGuard((string)$this->service->option('rate_file', BridgeGuard::defaultPath()));
+
+            // Size first: an oversized body is refused before the token check
+            // would even matter, and before anything is parsed.
+            if (!$guard->bodyAllowed(isset($_SERVER) ? $_SERVER : [])) {
+                $this->respond([
+                    'ok' => false,
+                    'schema' => CliAnything::SCHEMA_VERSION,
+                    'error' => [
+                        'code' => 'PAYLOAD_TOO_LARGE',
+                        'message' => 'The request body is larger than ' . BridgeGuard::MAX_BODY . ' bytes.',
+                        'context' => [],
+                    ],
+                ], 413);
+
+                return;
+            }
+
             $this->guardToken();
+
+            $limit = $guard->allow($this->providedToken(), $this->remoteAddress());
+
+            if (!$limit['allowed']) {
+                if (!headers_sent()) {
+                    header('Retry-After: ' . $limit['retry_after']);
+                }
+
+                $this->respond([
+                    'ok' => false,
+                    'schema' => CliAnything::SCHEMA_VERSION,
+                    'error' => [
+                        'code' => 'RATE_LIMITED',
+                        'message' => 'Too many requests. Retry after ' . $limit['retry_after'] . ' seconds.',
+                        'context' => ['retry_after' => $limit['retry_after']],
+                    ],
+                ], 429);
+
+                return;
+            }
 
             $params = array_merge($this->params(), $routeParams);
             $data = $this->run($action, $params);
 
-            $this->respond(CliAnything::success($action, $data, ['transport' => 'http']), 200);
+            $this->respond(
+                CliAnything::success($action, $data, ['transport' => 'http', 'rate_remaining' => $limit['remaining']]),
+                200
+            );
         } catch (CliAnythingException $error) {
-            $this->respond($error->toArray(), $this->statusFor($error->errorCode()));
+            // Static options: `$this->service` is null when construction
+            // itself threw, and dereferencing it here would turn a clean
+            // error envelope into a fatal.
+            $debug = (bool)(CliAnything::options()['debug'] ?? false);
+
+            $this->respond($error->toArray($debug), $this->statusFor($error->errorCode()));
         } catch (\Throwable $error) {
-            $this->respond([
-                'ok' => false,
-                'schema' => CliAnything::SCHEMA_VERSION,
-                'error' => [
-                    'code' => 'UNEXPECTED_ERROR',
-                    'message' => $error->getMessage(),
-                    'context' => [],
-                ],
-            ], 500);
+            // Internal text never leaves the server unless the operator asked
+            // for it: Query::getError() carries table names and SQL fragments.
+            $this->respond(BridgeGuard::envelope($error, (bool)CliAnything::options()['debug']), 500);
         }
+    }
+
+    /**
+     * Where the request came from, for the per-caller bucket.
+     *
+     * @return string
+     */
+    private function remoteAddress(): string
+    {
+        return isset($_SERVER['REMOTE_ADDR']) ? (string)$_SERVER['REMOTE_ADDR'] : '';
     }
 
     /**
@@ -73,6 +252,9 @@ class CliAnythingHttp
     private function run(string $action, array $params): array
     {
         switch ($action) {
+            case 'schema':
+                return self::schema();
+
             case 'doctor':
                 return $this->service->doctor();
 
@@ -81,7 +263,8 @@ class CliAnythingHttp
                     $this->stringParam($params, 'q'),
                     $this->intParam($params, 'limit', 20),
                     $this->intParam($params, 'offset', 0),
-                    $this->stringParam($params, 'sort', false, 'relevance')
+                    $this->stringParam($params, 'sort', false, 'relevance'),
+                    $this->truthy($params['include_hidden'] ?? $params['hidden'] ?? false)
                 );
 
             case 'biblio.get':
@@ -108,11 +291,66 @@ class CliAnythingHttp
                 return $this->service->loanList(
                     $this->stringParam($params, 'status', false, 'active'),
                     $this->stringParam($params, 'member'),
-                    $this->intParam($params, 'limit', 20)
+                    $this->intParam($params, 'limit', 20),
+                    $this->intParam($params, 'offset', 0)
+                );
+
+            case 'member.list':
+                $reveal = $this->truthy($params['reveal'] ?? false);
+                if ($reveal && !(bool)$this->service->option('allow_pii_reveal', false)) {
+                    throw new CliAnythingException(
+                        'PII_REVEAL_DISABLED',
+                        'Revealing patron PII over HTTP is disabled. Enable allow_pii_reveal in config/cli_anything.php.'
+                    );
+                }
+
+                return $this->service->memberList(
+                    $this->stringParam($params, 'status', false, 'active'),
+                    $this->stringParam($params, 'q'),
+                    $this->intParam($params, 'limit', 20),
+                    $this->intParam($params, 'offset', 0),
+                    $reveal ? false : (bool)$this->service->option('redact_pii', true)
+                );
+
+            case 'fines.list':
+                return $this->service->finesList(
+                    $this->stringParam($params, 'member'),
+                    $this->stringParam($params, 'from'),
+                    $this->stringParam($params, 'to'),
+                    $this->intParam($params, 'limit', 20),
+                    $this->intParam($params, 'offset', 0)
+                );
+
+            case 'reserve.list':
+                return $this->service->reserveList(
+                    $this->stringParam($params, 'status', false, 'active'),
+                    $this->stringParam($params, 'member'),
+                    $this->intParam($params, 'biblio', 0),
+                    $this->stringParam($params, 'item'),
+                    $this->intParam($params, 'limit', 20),
+                    $this->intParam($params, 'offset', 0)
+                );
+
+            case 'loan.history':
+                return $this->service->loanHistory(
+                    $this->stringParam($params, 'member'),
+                    $this->stringParam($params, 'from'),
+                    $this->stringParam($params, 'to'),
+                    $this->intParam($params, 'limit', 20),
+                    $this->intParam($params, 'offset', 0)
+                );
+
+            case 'calendar.list':
+                return $this->service->calendarList(
+                    $this->stringParam($params, 'from'),
+                    $this->stringParam($params, 'to')
                 );
 
             case 'report.summary':
-                return $this->service->reportSummary();
+                return $this->service->reportSummary(
+                    $this->stringParam($params, 'from'),
+                    $this->stringParam($params, 'to')
+                );
 
             case 'loan.checkout':
                 $this->requirePost('loan.checkout');
@@ -194,8 +432,8 @@ class CliAnythingHttp
 
         $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
         if (stripos($contentType, 'application/json') !== false) {
-            $raw = file_get_contents('php://input');
-            $decoded = json_decode((string)$raw, true);
+            $body = (new BridgeGuard())->readBody();
+            $decoded = $body['too_large'] ? null : json_decode((string)$body['raw'], true);
             if (is_array($decoded)) {
                 $params = array_merge($params, $decoded);
             }
@@ -285,6 +523,9 @@ class CliAnythingHttp
             'PII_REVEAL_DISABLED' => 403,
             'METHOD_NOT_ALLOWED' => 405,
             'INVALID_ARGUMENT' => 400,
+            'TABLE_MISSING' => 503,
+            'PAYLOAD_TOO_LARGE' => 413,
+            'RATE_LIMITED' => 429,
             'UNKNOWN_ENDPOINT' => 404,
             'BIBLIO_NOT_FOUND' => 404,
             'ITEM_NOT_FOUND' => 404,

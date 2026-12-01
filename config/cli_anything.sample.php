@@ -11,6 +11,8 @@
  *   SLIMS_CLI_ANYTHING_ALLOW_BULK
  *   SLIMS_CLI_ANYTHING_BACKUP_DIR
  *   SLIMS_CLI_ANYTHING_USER_ID
+ *   SLIMS_CLI_ANYTHING_RATE_FILE
+ *   SLIMS_CLI_ANYTHING_DEBUG
  *
  * Generate a token with:  php -r "echo bin2hex(random_bytes(24)), PHP_EOL;"
  */
@@ -77,6 +79,23 @@ return [
      * Default page size for list endpoints (hard cap: 100).
      */
     'default_limit' => 20,
+
+    /**
+     * Where the HTTP bridge keeps its per-caller request counters.
+     *
+     * One JSON file, `flock`-protected, pruned on every write. Empty string
+     * = <slims>/files/chatbot/cli-anything-rate.json, which is already
+     * protected by the chatbot's deny-all .htaccess. Point it outside the
+     * web root if you prefer; the directory must be writable by PHP.
+     */
+    'rate_file' => '',
+
+    /**
+     * Include internal error messages and SQL context in HTTP error
+     * envelopes. Off by default: `Query::getError()` carries table names and
+     * fragments. Turn it on only while debugging a staging copy.
+     */
+    'debug' => false,
     /**
      * Catalogue search: ranking weights and typo tolerance.
      *

@@ -24,6 +24,9 @@ final class ChannelStore
     /** Prefix that makes a direct HTTP hit a no-op. */
     const GUARD = "<?php exit; ?>\n";
 
+    /** Kept for callers that read the deny rule from the store. */
+    const HTACCESS = LogStore::DENY_HTACCESS;
+
     /** @var string */
     private $dir;
 
@@ -133,6 +136,133 @@ final class ChannelStore
     }
 
     /**
+     * Keep what the last answer can be continued from (ids, offset, total).
+     *
+     * Deliberately tiny and PII-free: a channel file already holds counters
+     * and a pending action, and the pointer to a list must not become a
+     * second conversation transcript on disk.
+     *
+     * @param string   $key
+     * @param array    $context
+     * @param int      $ttl seconds
+     * @param int|null $now
+     * @return void
+     */
+    public function putContext(string $key, array $context, int $ttl, ?int $now = null)
+    {
+        $now = is_null($now) ? time() : $now;
+        $keep = [
+            'ids' => array_slice(array_map('intval', (array)($context['ids'] ?? [])), 0, 20),
+            'offset' => max(0, (int)($context['offset'] ?? 0)),
+            'total' => max(0, (int)($context['total'] ?? 0)),
+            'q' => substr((string)($context['q'] ?? ''), 0, 120),
+            'sort' => substr((string)($context['sort'] ?? ''), 0, 20),
+        ];
+
+        if (empty($keep['ids'])) {
+            return;
+        }
+
+        $this->mutate($key, function (array $state) use ($keep, $ttl, $now) {
+            $state['context'] = $keep;
+            $state['context_exp'] = $now + max(60, $ttl);
+
+            return ['state' => $state, 'result' => true];
+        }, $now);
+    }
+
+    /**
+     * First time this key is seen within the window? `true`, and the key is
+     * claimed. Every later call inside the window gets `false`.
+     *
+     * Used for provider message ids: a redelivered webhook must be answered
+     * idempotently, and "the same text ten seconds apart" is not a duplicate
+     * someone wants suppressed — the id is.
+     *
+     * @param string   $key
+     * @param int      $ttl seconds
+     * @param int|null $now
+     * @return bool
+     */
+    public function markOnce(string $key, int $ttl = 600, ?int $now = null): bool
+    {
+        $now = is_null($now) ? time() : $now;
+        $ttl = max(60, $ttl);
+
+        return (bool)$this->mutate($key, function (array $state) use ($now, $ttl) {
+            if (isset($state['seen_at']) && ($now - (int)$state['seen_at']) < $ttl) {
+                return ['state' => $state, 'result' => false];
+            }
+
+            $state['seen_at'] = $now;
+
+            return ['state' => $state, 'result' => true];
+        }, $now);
+    }
+
+    /**
+     * Remember the request id of the last answer, so a text thumbs-down can
+     * attach to it. Same file and lifetime as the rest of the sender state.
+     *
+     * @param string   $key
+     * @param string   $req
+     * @param int      $ttl seconds
+     * @param int|null $now
+     * @return void
+     */
+    public function putLastReq(string $key, string $req, int $ttl = 900, ?int $now = null)
+    {
+        $now = is_null($now) ? time() : $now;
+
+        if (!LogStore::validReq($req)) {
+            return;
+        }
+
+        $this->mutate($key, function (array $state) use ($req, $ttl, $now) {
+            $state['last_req'] = $req;
+            $state['last_req_exp'] = $now + max(60, $ttl);
+
+            return ['state' => $state, 'result' => true];
+        }, $now);
+    }
+
+    /**
+     * @param string   $key
+     * @param int|null $now
+     * @return string
+     */
+    public function lastReq(string $key, ?int $now = null): string
+    {
+        $now = is_null($now) ? time() : $now;
+        $state = $this->read($key);
+
+        if ((int)($state['last_req_exp'] ?? 0) < $now) {
+            return '';
+        }
+
+        return (string)($state['last_req'] ?? '');
+    }
+
+    /**
+     * The stored follow-up context, or [] when there is none or it expired.
+     *
+     * @param string   $key
+     * @param int|null $now
+     * @return array
+     */
+    public function context(string $key, ?int $now = null): array
+    {
+        $now = is_null($now) ? time() : $now;
+        $state = $this->read($key);
+
+        if (empty($state['context']) || (int)($state['context_exp'] ?? 0) < $now) {
+            return [];
+        }
+
+        return (array)$state['context'];
+    }
+
+    /**
      * @param string $key
      * @return void
      */
@@ -230,6 +360,28 @@ final class ChannelStore
             unset($state['action'], $state['action_exp']);
         }
 
+        if (isset($state['context_exp']) && (int)$state['context_exp'] < $now) {
+            unset($state['context'], $state['context_exp']);
+        }
+
+        if (isset($state['last_req_exp']) && (int)$state['last_req_exp'] < $now) {
+            unset($state['last_req'], $state['last_req_exp']);
+        }
+
+        // A bucket whose window is over counts nothing: keeping it forever
+        // grows every sender file for as long as the install runs.
+        if (isset($state['buckets']) && is_array($state['buckets'])) {
+            foreach ($state['buckets'] as $name => $bucket) {
+                $start = (int)($bucket['start'] ?? 0);
+
+                // Two hours covers the longest window this store is asked
+                // for (`global-hourly`, 3600 s).
+                if ($start <= 0 || ($now - $start) >= 7200) {
+                    unset($state['buckets'][$name]);
+                }
+            }
+        }
+
         return $state;
     }
 
@@ -272,15 +424,9 @@ final class ChannelStore
             return;
         }
 
-        if (!@mkdir($this->dir, 0700, true) && !is_dir($this->dir)) {
+        if (!LogStore::ensureDir($this->dir)) {
             throw new \RuntimeException('Cannot create the chatbot channel store at ' . $this->dir);
         }
-
-        @file_put_contents($this->dir . 'index.html', '');
-        @file_put_contents(
-            $this->dir . '.htaccess',
-            "Require all denied\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n"
-        );
     }
 
     /**
