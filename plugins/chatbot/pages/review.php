@@ -18,6 +18,13 @@
 
 defined('INDEX_AUTH') or die('Direct access is not allowed');
 
+// The page arrives through admin/plugin_container.php, which only boots
+// sysconfig: the staff session is not started there. Without these two
+// includes Actor::fromAdmin() sees an empty $_SESSION and every guard below
+// refuses the page to a perfectly valid administrator.
+require SB . 'admin/default/session.inc.php';
+require SB . 'admin/default/session_check.inc.php';
+
 require_once __DIR__ . '/../bootstrap.php';
 
 use Chatbot\Admin;

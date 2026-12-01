@@ -31,6 +31,7 @@ final class Policy
             Intent::BIBLIO_LIST,
             Intent::BIBLIO_GET,
             Intent::ITEM_GET,
+            Intent::FOLLOW_UP,
             Intent::NONE,
         ],
         self::MEMBER => [
@@ -44,6 +45,7 @@ final class Policy
             Intent::MY_LOANS,
             Intent::MY_PROFILE,
             Intent::MY_EXTEND,
+            Intent::FOLLOW_UP,
             Intent::NONE,
         ],
         self::STAFF => [
@@ -61,6 +63,7 @@ final class Policy
             Intent::LOAN_CHECKOUT,
             Intent::LOAN_CHECKIN,
             Intent::LOAN_EXTEND,
+            Intent::FOLLOW_UP,
             Intent::NONE,
         ],
     ];

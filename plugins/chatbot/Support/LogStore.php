@@ -25,6 +25,9 @@ final class LogStore
     /** Prefix that makes a direct HTTP hit a no-op. */
     const GUARD = "<?php exit; ?>\n";
 
+    /** Deny-all rule for the data directory (Apache 2.2 and 2.4). */
+    const DENY_HTACCESS = "Require all denied\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n";
+
     /** Record types. */
     const MESSAGE = 'message';
     const FEEDBACK = 'feedback';
@@ -33,6 +36,7 @@ final class LogStore
     const FIELDS = [
         'req', 'surface', 'role', 'locale', 'q', 'q_hash', 'intent', 'faq_id',
         'stage', 'ms', 'write', 'confirm', 'guard', 'feedback', 'err',
+        'tokens_in', 'tokens_out',
     ];
 
     /** @var array */
@@ -66,6 +70,59 @@ final class LogStore
         $root = defined('SB') ? SB : dirname(__DIR__, 3) . DIRECTORY_SEPARATOR;
 
         return rtrim($root, '/\\') . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'chatbot';
+    }
+
+    /**
+     * Create the chatbot data directory and make it unreachable over HTTP.
+     *
+     * Everything the plugin writes -- the conversation log, the FAQ overlay,
+     * the guard rules, the breaker state and `llm.php` with the API key --
+     * lives in one directory. `ChannelStore` used to be the only writer that
+     * created a deny-all `.htaccess`; on a host where PHP is handled outside
+     * mod_php (FPM/CGI) the other files could be served as plain text, key
+     * included. One helper, called by every writer, removes that luck.
+     *
+     * @param string $dir
+     * @return bool
+     */
+    public static function ensureDir(string $dir): bool
+    {
+        $dir = rtrim($dir, '/\\');
+
+        if ($dir === '') {
+            return false;
+        }
+
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return false;
+        }
+
+        @chmod($dir, 0700);
+
+        $index = $dir . DIRECTORY_SEPARATOR . 'index.html';
+
+        if (!is_file($index)) {
+            @file_put_contents($index, '');
+        }
+
+        $htaccess = $dir . DIRECTORY_SEPARATOR . '.htaccess';
+
+        // Written once, not on every call: a site may have tightened it.
+        if (!is_file($htaccess)) {
+            @file_put_contents($htaccess, self::DENY_HTACCESS);
+        }
+
+        return true;
+    }
+
+    /**
+     * The rule used for the data directory. Apache 2.2 and 2.4.
+     *
+     * @return string
+     */
+    public static function denyHtaccess(): string
+    {
+        return self::DENY_HTACCESS;
     }
 
     /**
@@ -153,6 +210,10 @@ final class LogStore
             return false;
         }
 
+        // `llm.php` and the log share this directory: it must be protected
+        // before the first byte is written, not after.
+        self::ensureDir($this->dir);
+
         $message = (string)($entry['q'] ?? '');
         $row = [
             'kind' => self::MESSAGE,
@@ -179,6 +240,16 @@ final class LogStore
 
         foreach (['intent', 'faq_id', 'stage', 'confirm', 'guard', 'err'] as $key) {
             $row[$key] = substr((string)($row[$key] ?? ''), 0, 40);
+        }
+
+        // Only rows that actually called a model carry tokens; everything
+        // else leaves the keys out so old logs and new ones read alike.
+        foreach (['tokens_in', 'tokens_out'] as $key) {
+            $value = max(0, (int)($entry[$key] ?? 0));
+
+            if ($value > 0) {
+                $row[$key] = $value;
+            }
         }
 
         return $this->append($row);
@@ -298,12 +369,33 @@ final class LogStore
         $intents = [];
         $unanswered = [];
         $writes = 0;
+        $answeredByModel = 0;
+        $modelFailures = 0;
+        $tokensIn = 0;
+        $tokensOut = 0;
+        $tokenRows = 0;
 
         foreach ($rows as $row) {
             $intent = (string)($row['intent'] ?? '');
             $ms += (int)($row['ms'] ?? 0);
             $times[] = (int)($row['ms'] ?? 0);
             $intents[$intent === '' ? 'none' : $intent] = ($intents[$intent === '' ? 'none' : $intent] ?? 0) + 1;
+            $stage = (string)($row['stage'] ?? '');
+
+            if ($stage === 'llm') {
+                $answeredByModel++;
+            } elseif (strpos($stage, 'llm-') === 0) {
+                $modelFailures++;
+            }
+
+            $in = (int)($row['tokens_in'] ?? 0);
+            $out = (int)($row['tokens_out'] ?? 0);
+
+            if ($in > 0 || $out > 0) {
+                $tokensIn += $in;
+                $tokensOut += $out;
+                $tokenRows++;
+            }
 
             if ((string)($row['guard'] ?? '') !== '') {
                 $guarded++;
@@ -355,6 +447,12 @@ final class LogStore
             'p95_ms' => self::percentile($times, 95),
             'intents' => array_slice($intents, 0, 8, true),
             'top_unanswered' => array_slice(array_values($unanswered), 0, 10),
+            'llm' => $answeredByModel,
+            'llm_failed' => $modelFailures,
+            'tokens_in' => $tokensIn,
+            'tokens_out' => $tokensOut,
+            'tokens_total' => $tokensIn + $tokensOut,
+            'tokens_avg' => $tokenRows > 0 ? (int)round(($tokensIn + $tokensOut) / $tokenRows) : 0,
         ];
     }
 
@@ -424,9 +522,7 @@ final class LogStore
     {
         $dir = $this->dir;
 
-        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
-            return false;
-        }
+        self::ensureDir($dir);
 
         $path = $this->path();
         $line = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n";
@@ -591,6 +687,16 @@ final class LogStore
             }
         }
 
+        // `stage` is a prefix filter on purpose: `llm` must also catch
+        // `llm-error`, `llm-circuit` and `llm-budget`.
+        if (!empty($filters['stage'])) {
+            $stage = (string)($row['stage'] ?? '');
+
+            if (strpos($stage, (string)$filters['stage']) !== 0) {
+                return false;
+            }
+        }
+
         if (isset($filters['answered'])) {
             $isAnswered = !in_array((string)($row['intent'] ?? ''), ['', 'none', Intent::NONE], true);
 
@@ -626,9 +732,7 @@ final class LogStore
             return trim($salt);
         }
 
-        if (!is_dir($this->dir)) {
-            @mkdir($this->dir, 0700, true);
-        }
+        self::ensureDir($this->dir);
 
         try {
             $salt = bin2hex(random_bytes(32));

@@ -205,11 +205,14 @@ proses. Retensi bawaan 90 hari.
 Staf membuka **System → Chatbot history**:
 
 * saring per rentang hari, permukaan (OPAC, admin, WhatsApp, Telegram), peran,
+  tahap jawaban (FAQ, katalog, jawaban model, dan alasan model tidak dipakai),
   "belum terjawab", dan "ditandai tidak membantu";
-* klik satu percakapan untuk melihat rinciannya;
-* ekspor CSV (tanpa data pribadi);
+* klik satu percakapan untuk melihat rinciannya, termasuk tahap yang
+  menghasilkan jawaban itu;
+* ekspor CSV (tanpa data pribadi), kolom `stage` ikut;
 * angka mingguan: persen terjawab, jumlah yang belum terjawab, 👍/👎, latensi
-  p50/p95, aturan guard yang menolak, dan daftar pertanyaan yang paling sering ditanya tetapi tidak
+  p50/p95, aturan guard yang menolak, berapa jawaban yang benar-benar datang
+  dari model, dan daftar pertanyaan yang paling sering ditanya tetapi tidak
   pernah terjawab.
 
 Dari terminal: `php index.php chatbot:log --days=7 --unanswered`.
@@ -462,6 +465,10 @@ Yang perlu dipahami:
 | `chatbot:selftest` menyebut "repaired at load" | ada nilai salah ketik di `config/chatbot.php` | betulkan nilainya; chat tetap jalan dengan nilai aman |
 | Integrasi WhatsApp menerima 413 | badan permintaan lebih dari 256 KB | kirim hanya pesan yang relevan, bukan riwayat percakapan |
 | Uji koneksi model gagal | URL dasar, kunci, atau izin host | lihat [04_llm.md](04_llm.md) untuk arti tiap kode |
+| Model tiba-tiba berhenti menjawab, riwayat mencatat `llm-budget` | kuota per jam habis (`max_calls_per_hour`) | naikkan bila memang disengaja; chat tetap jalan tanpa model |
+| Model tidak pernah dipanggil meski saklar menyala | `use_for_answers` mati, breaker terbuka, atau `base_url` ditolak | periksa baris status di **Chatbot LLM**; alasan penolakan host tertulis di sana |
+| Server model lokal bernama (`host.docker.internal`) ditolak | nama tidak bisa dipastikan sebagai alamat privat | tambahkan ke **Selalu izinkan host ini** |
+| Jawaban model tidak punya tanda "otomatis" | `label_replies` dimatikan | nyalakan bila pengunjung perlu tahu itu bukan kebijakan resmi |
 | Webhook menjawab `404 CHATBOT_DISABLED` | `channel.enabled` mati atau `token` kosong | isi keduanya, lalu simpan ulang |
 | Webhook menjawab `401 UNAUTHORIZED` | header token salah atau gateway tidak mengirimnya | samakan dengan `channel.token` |
 | Balasan selalu "masuk ke area anggota" | nomor/chat id belum terdaftar | tambahkan ke `channel.members` atau `channel.staff` |

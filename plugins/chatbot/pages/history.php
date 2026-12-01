@@ -11,6 +11,13 @@
 
 defined('INDEX_AUTH') or die('Direct access is not allowed');
 
+// The page arrives through admin/plugin_container.php, which only boots
+// sysconfig: the staff session is not started there. Without these two
+// includes Actor::fromAdmin() sees an empty $_SESSION and every guard below
+// refuses the page to a perfectly valid administrator.
+require SB . 'admin/default/session.inc.php';
+require SB . 'admin/default/session_check.inc.php';
+
 require_once __DIR__ . '/../bootstrap.php';
 
 use Chatbot\Actor;
@@ -79,7 +86,16 @@ if (isset($_GET['req']) && LogStore::validReq((string)$_GET['req'])) {
             . $e(Lang::t($chatbotLocale, 'history_latency', [
                 'p50' => $chatbotSummary['p50_ms'],
                 'p95' => $chatbotSummary['p95_ms'],
-            ]));
+            ])) . ' · '
+            . $e(Lang::t($chatbotLocale, 'history_llm', [
+                'llm' => $chatbotSummary['llm'],
+                'failed' => $chatbotSummary['llm_failed'],
+            ]))
+            . ($chatbotSummary['tokens_total'] > 0 ? ' · ' . $e(Lang::t($chatbotLocale, 'history_tokens', [
+                'total' => $chatbotSummary['tokens_total'],
+                'in' => $chatbotSummary['tokens_in'],
+                'out' => $chatbotSummary['tokens_out'],
+            ])) : '');
         ?>
     </p>
 
@@ -87,7 +103,7 @@ if (isset($_GET['req']) && LogStore::validReq((string)$_GET['req'])) {
         <?php
         // Keep whatever the admin template uses to route to this page.
         foreach ($_GET as $chatbotKey => $chatbotValue) {
-            if (in_array($chatbotKey, ['days', 'surface', 'role', 'answered', 'feedback', 'q', 'page', 'req', 'export'], true)) {
+            if (in_array($chatbotKey, ['days', 'surface', 'role', 'stage', 'answered', 'feedback', 'q', 'page', 'req', 'export'], true)) {
                 continue;
             }
 
@@ -121,6 +137,13 @@ if (isset($_GET['req']) && LogStore::validReq((string)$_GET['req'])) {
                 <?php } ?>
             </select>
         </label>
+        <label><?php echo $e(Lang::t($chatbotLocale, 'history_stage')); ?>
+            <select name="stage">
+                <?php foreach (History::stages() as $chatbotStage) { ?>
+                    <option value="<?php echo $e($chatbotStage); ?>"<?php echo ($chatbotFilters['stage'] ?? '') === $chatbotStage ? ' selected' : ''; ?>><?php echo $e(History::stageLabel($chatbotStage, $chatbotLocale)); ?></option>
+                <?php } ?>
+            </select>
+        </label>
         <label><?php echo $e(Lang::t($chatbotLocale, 'history_answered_only')); ?>
             <select name="answered">
                 <option value="">*</option>
@@ -128,7 +151,7 @@ if (isset($_GET['req']) && LogStore::validReq((string)$_GET['req'])) {
                 <option value="0"<?php echo (isset($chatbotFilters['answered']) && !$chatbotFilters['answered']) ? ' selected' : ''; ?>><?php echo $e(Lang::t($chatbotLocale, 'history_unanswered_only')); ?></option>
             </select>
         </label>
-        <label><?php echo $e(Lang::t($chatbotLocale, 'history_feedback')); ?>
+        <label><?php echo $e(Lang::t($chatbotLocale, 'history_feedback_filter')); ?>
             <select name="feedback">
                 <option value="">*</option>
                 <option value="down"<?php echo ($chatbotFilters['feedback'] ?? '') === 'down' ? ' selected' : ''; ?>><?php echo $e(Lang::t($chatbotLocale, 'history_feedback_down')); ?></option>
@@ -164,6 +187,7 @@ if (isset($_GET['req']) && LogStore::validReq((string)$_GET['req'])) {
                     'history_request' => $chatbotDetail['req'] ?? '',
                     'history_question' => $chatbotDetail['q'] ?? '',
                     'history_intent' => $chatbotDetail['intent'] ?? '',
+                    'history_stage' => History::stageLabel((string)($chatbotDetail['stage'] ?? ''), $chatbotLocale),
                     'history_surface' => $chatbotDetail['surface'] ?? '',
                     'history_role' => $chatbotDetail['role'] ?? '',
                     'history_ms' => (string)($chatbotDetail['ms'] ?? ''),

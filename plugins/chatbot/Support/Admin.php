@@ -14,12 +14,12 @@ namespace Chatbot;
 final class Admin
 {
     /** @var string[] */
-    const FLAGS = ['admin_history', 'admin_overlay', 'admin_rules'];
+    const FLAGS = ['admin_history', 'admin_overlay', 'admin_rules', 'admin_llm'];
 
     /**
      * @param array  $actor
      * @param array  $config
-     * @param string $flag admin_history|admin_overlay|admin_rules
+     * @param string $flag admin_history|admin_overlay|admin_rules|admin_llm
      * @return bool
      */
     public static function can(array $actor, array $config, string $flag): bool

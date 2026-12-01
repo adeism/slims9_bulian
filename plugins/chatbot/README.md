@@ -462,18 +462,21 @@ files/chatbot/log-YYYYMM.ndjson.php     one file per month, rotated at 5 MB
 ```
 
 No table, no schema change. Each row holds the surface, the role, the intent,
-the FAQ entry, the latency, the confirmation state and the guard rule that
-fired. It deliberately does **not** hold a member id (only a salted hash), a
+the stage (`faq`, `exact`, `llm`, `llm-error`, `llm-circuit`,
+`llm-throttled`, `llm-budget`, ...), the FAQ entry, the latency, the
+confirmation state and the guard rule that fired. The history page filters on
+the stage and prints two model numbers, so "how often does the model actually
+answer?" is a number, not a guess. It deliberately does **not** hold a member id (only a salted hash), a
 name, an e-mail or an IP; the question is cut to `log.truncate` characters, or
 reduced to a hash when `log.store_message` is false. A failed write never
 breaks an answer.
 
 * **System -> Chatbot history** (staff) filters by day range, surface, role,
-  answered/unanswered, thumbs-down and text, drills into one conversation,
+  stage, answered/unanswered, thumbs-down and text, drills into one conversation,
   shows the week's numbers (answered %, misses, feedback, p50/p95 latency) and
   exports CSV.
 * `php index.php chatbot:log --days=7 --unanswered` is the same view for cron
-  and for a terminal.
+  and for a terminal; `--json` and `--feedback=down` are the same filters.
 * Thumbs up/down on an answer (OPAC and channels) attach to the original row
   by request id, so `--feedback=down` is a real queue.
 
@@ -565,7 +568,9 @@ php index.php chatbot:llm --test --json
 Exit codes: `0` reachable, `1` the test failed, `2` not configured (off, or no
 model). The staff page writes `files/chatbot/llm.php` (0600, PHP guard,
 outside git) so the config file stays in version control without a secret;
-`config['llm']['file']` overrides that path.
+`config['llm']['file']` overrides that path. `save()` writes every key it
+knows, so a POST that omits a field cannot turn it off; an empty API key keeps
+the stored one.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -579,10 +584,21 @@ outside git) so the config file stays in version control without a secret;
 | `temperature` | `0.2` | 0-2 |
 | `verify_tls` | `true` | keep it on for anything leaving the machine |
 | `allow_remote` | `false` | a host outside the local network needs an explicit yes |
-| `max_calls_per_minute` | `6` | model calls per session, per minute |
+| `allow_hosts` | `[]` | names always reached, e.g. `host.docker.internal`, `ollama.lan`; metadata is refused even here |
+| `max_calls_per_minute` | `6` | model calls per session (per sender on a channel), per minute |
+| `max_calls_per_hour` | `60` | model calls per hour for the whole installation |
 | `use_for_answers` | `true` | let the model answer where the engine has none |
+| `label_replies` | `true` | tell the visitor the reply was produced automatically |
 | `circuit_failures` | `3` | consecutive failures before the breaker opens |
 | `circuit_cooldown` | `300` | seconds the breaker stays open |
+
+The page, `config/chatbot.php` and `files/chatbot/llm.php` now carry the same
+keys. `save()` writes every one of them, so saving the form cannot silently
+turn `use_for_answers` back on or drop the breaker settings. Every writer
+creates its directory through `LogStore::ensureDir()`: `0700`, an empty
+`index.html`, and one deny-all `.htaccess` (written once, so a tightened rule
+is never overwritten). The hourly counter lives in that same directory as
+`llm-budget.json`, locked with `flock`.
 
 The prompt is two messages: one instruction ("answer in this language, at most
 60 words, you cannot see the catalogue, loans, members or opening hours, never
@@ -595,6 +611,19 @@ deterministic answer that would have been sent anyway, the failure code goes to
 the conversation log as `stage=llm-error`, and the breaker counts it. Three
 failures in a row stop the calls for five minutes so a dead server cannot add a
 timeout to every question; **Chatbot LLM** shows the state and a reset button.
+
+Which addresses may be reached, by design:
+
+* `http`/`https` only, no userinfo, query or fragment, no redirect followed;
+* cloud metadata (`169.254.169.254`, `metadata.google.internal`, ...) is
+  always refused, including its IPv6 spellings `[::ffff:169.254.169.254]`,
+  `[::ffff:a9fe:a9fe]`, and a trailing dot (`metadata.google.internal.`);
+* a *name* is allowed only when every address it resolves to is allowed; a
+  name that does not resolve is refused instead of guessed;
+* private addresses (`10/8`, `172.16/12`, `192.168/16`, `127/8`, `::1`,
+  `fc00::/7`) are reachable without `allow_remote`; public ones need it;
+* `allow_hosts` is the documented exception for an internal model server
+  reached by name — it never overrides the metadata rule.
 
 What the client refuses, by design:
 
@@ -775,16 +804,42 @@ Pending actions and counters live in `channel.storage_dir`, defaulting to
 a phone number never appears on disk. Two buckets are counted per sender:
 `messages` (per minute) and `writes` (per hour, from `max_writes_per_hour`).
 
+### Signatures and duplicates
+
+Two protections on top of the shared token, both optional:
+
+* `channel.signature_secret` — when set, the raw body must carry a valid
+  `X-Hub-Signature-256: sha256=<hex>` (HMAC-SHA256 of the bytes as sent). This
+  is Meta's format; an unsigned or badly signed body is `401` before it is
+  parsed.
+* **Duplicate message ids.** When the payload carries `message_id` (or the
+  WhatsApp `id`), the sender store remembers it for 10 minutes and a
+  redelivered webhook answers *"that message was already answered"* instead of
+  running the engine twice. Plain repeats without an id are answered again —
+  the id is the dedupe key, not the text.
+
+Telegram's `X-Telegram-Bot-Api-Secret-Token` is **not** checked by the plugin;
+check it in the relay. See [`docs/plans/chatbot-channel-relay.md`](../../docs/plans/chatbot-channel-relay.md)
+for the full relay contract, including why the plugin does not send messages
+outbound.
+
 ### Console equivalents
 
 `php index.php chatbot:ask "pinjaman saya" --role=member --as=123` answers the
 same question with the same engine, one message at a time and without the
 store — useful to reproduce what a gateway reported.
 
+`--channel=whatsapp` prints the plain-text rendering the sender would receive,
+and `--locale=id|en` answers in that language without editing the config:
+
+```bash
+php index.php chatbot:ask "pinjaman saya" --role=member --as=M001 --channel=whatsapp --locale=id
+```
+
 ## Console equivalents
 
 ```bash
-php index.php chatbot:selftest                 # 180 offline checks, no DB
+php index.php chatbot:selftest                 # 232 offline checks, no DB
 php index.php chatbot:ask "pinjaman terlambat" # staff view
 php index.php chatbot:ask "pinjaman saya" --role=member --as=123
 php index.php chatbot:ask "pinjamkan B00001 ke anggota 123" --commit
@@ -894,7 +949,7 @@ plugins/chatbot/
 │   ├── vendor/
 │   │   ├── CliAnything.php     copy of the service, stock-install fallback
 │   │   └── README.md           why it exists and how to re-sync it
-│   └── SelfTest.php            206 assertions
+│   └── SelfTest.php            232 assertions
 ├── pages/
 │   ├── opac.php                ?p=chatbot (guest + member)
 │   ├── admin.php               System -> Chatbot (staff)
@@ -929,17 +984,24 @@ rendering, sort hints, hidden records, configurable weights, the optional
 FULLTEXT branch), the FAQ (content validation, phrase and typo matching, the
 coverage guard, locale selection, the help listing), the conversation log
 (format, guard prefix, hashing, truncation, rotation, retention, unwritable
-directory, HTTP and channel rows), the staff history (filters, paging, CSV
-quoting, escaping, permission gate), the overlay (drafts, activation, hidden
+directory, HTTP and channel rows), the staff history (filters including the
+stage prefix, paging, CSV quoting and its stage column, the model counters,
+escaping, permission gate), the overlay (drafts, activation, hidden
 entries, refused input, audit, revert, preview), the guard (bypass variants,
 invalid rules, answer screening, over-blocking), the evaluation targets
 (corpus accuracy, threshold plateau, typo tolerance, language parity, render
 contract), the model connection (settings repair, key masking, endpoint
-joining, request shape, address policy, every failure code, atomic save with
-audit) and its fallback behaviour (off = identical answer, prompt carries only
-the question, commands never reach the model, the answer guard screens it,
-timeouts keep the old text, the breaker opens after three failures, the
-per-minute budget), and the escaping of the rendered shell.
+joining, request shape, address policy including the metadata/IPv6/trailing-dot
+and resolved-address matrix, the saved allow-list, every failure code, atomic
+save with audit, a save that keeps the keys the form does not post) and its
+fallback behaviour (off = identical answer, file wins over config in both
+directions, prompt carries only the question, a cut question is flagged,
+commands never reach the model, the answer guard screens it, timeouts keep the
+old text, the breaker opens after three failures, the per-minute budget, the
+hourly budget shared by browsers and every sender, the automatic-answer
+notice), the staff surfaces (each page starts the session it checks, every
+label it prints exists in both languages, every flag in `Admin::FLAGS`), and
+the escaping of the rendered shell.
 
 ## Troubleshooting
 

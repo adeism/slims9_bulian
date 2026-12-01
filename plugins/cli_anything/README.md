@@ -29,13 +29,19 @@ Base path: `<slims>/index.php?p=api/cli-anything/v1/...`
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| GET | `/status` | token | doctor: gates, counts, checks |
-| GET | `/biblio?q=&limit=&offset=` | token | catalogue search |
+| GET | `/schema` | token | machine-readable endpoint list, limits and error codes |
+| GET | `/status` | token | doctor: gates, counts, checks (including chatbot state) |
+| GET | `/biblio?q=&limit=&offset=&include_hidden=1` | token | catalogue search; hidden titles only for staff |
 | GET | `/biblio/{id}` | token | metadata + authors + subjects + items |
 | GET | `/item/{item_code}` | token | copy + active loan |
-| GET | `/member/{id}?reveal=1` | token | PII masked unless `allow_pii_reveal` |
-| GET | `/loan?status=&member=&limit=` | token | active / overdue / returned / all |
-| GET | `/report/summary` | token | aggregate numbers |
+| GET | `/member/{id}?reveal=1` | token | one member; PII masked unless `allow_pii_reveal` |
+| GET | `/member?status=&q=&limit=&offset=` | token | member list (`active`/`expired`/`pending`/`all`) |
+| GET | `/loan?status=&member=&limit=&offset=` | token | active / overdue / returned / all |
+| GET | `/loan/history?member=&from=&to=&limit=&offset=` | token | circulation archive (`loan_history`) |
+| GET | `/reserve?status=&member=&biblio=&item=` | token | reservations (read-only) |
+| GET | `/fines?member=&from=&to=&limit=&offset=` | token | fine rows + filter totals |
+| GET | `/calendar?from=&to=` | token | closed days from `holiday` |
+| GET | `/report/summary?from=&to=` | token | aggregate numbers, optionally for a date range |
 | POST | `/loan/checkout` | token + `allow_write` (+ `allow_bulk`) | body: `{"member":"M1","items":"B1,B2","commit":true}` |
 | POST | `/loan/checkin` | token + `allow_write` | body: `{"loanid":12,"commit":true}` |
 | POST | `/loan/extend` | token + `allow_write` | body: `{"loanid":12,"commit":true}` |
@@ -74,7 +80,25 @@ curl -s -X POST -H "X-CLI-Anything-Token: $TOKEN" -H 'Content-Type: application/
 HTTP status follows the error code: `401` unauthorized, `403` gate refused,
 `404` unknown endpoint / unknown identifier, `405` write endpoint called with
 GET, `409` business-rule conflict (expired member, reservation, renewal limit),
-`500` transaction or backup failure, `503` bridge not configured.
+`413` body above 1 MiB, `429` rate limited (`Retry-After` set), `500`
+transaction or backup failure, `503` bridge not configured or a required table
+missing.
+
+### Rate limiting and error envelopes
+
+Every bridge route is capped at **60 requests per minute per token+caller**
+(`BridgeGuard`). Counters live in `rate_file` (default
+`files/chatbot/cli-anything-rate.json`, `flock`-protected, pruned after two
+windows). A 429 carries `Retry-After` and `error.context.retry_after`; a
+successful response carries `meta.rate_remaining`.
+
+Request bodies above 1 MiB are refused with `413 PAYLOAD_TOO_LARGE` **before**
+the token check and before anything is parsed.
+
+Error text is generic unless `debug` is on: the code and the HTTP status always
+tell you what happened, while `Query::getError()` (table names, SQL fragments)
+is never sent. Set `'debug' => true` only on a staging copy, or export
+`SLIMS_CLI_ANYTHING_DEBUG=1`.
 
 ## Security notes
 

@@ -201,7 +201,7 @@ cp config/chatbot.sample.php config/chatbot.php
 cp plugins/chatbot/Support/faq.sample.php config/chatbot.faq.php   # optional
 php index.php plugin:list --type=all && php index.php plugin:activate <id>
 
-php index.php chatbot:selftest                      # 206 offline checks
+php index.php chatbot:selftest                      # 232 offline checks
 php index.php chatbot:ask "pinjaman terlambat"      # staff view
 php index.php chatbot:ask "pinjaman saya" --role=member --as=123
 php index.php chatbot:ask "pinjamkan B00001 ke anggota 123" --commit
@@ -330,16 +330,20 @@ php plugins/chatbot/tests/run.php     # standalone runner
 php index.php chatbot:selftest        # inside SLiMS, same suite
 ```
 
-206 assertions cover the Indonesian/English intent table, role policy (guest,
+232 assertions cover the Indonesian/English intent table, role policy (guest,
 member, staff), confirmation replay/expiry/session binding, rate limits, the
 engine against a fake service, the HTTP pipeline (CSRF, empty message, disabled
 plugin), the WhatsApp/Telegram channel (payload shapes, allow-list identity,
-guest/member/staff answers, YA/BATAL confirmation, replay, throttle), the search
-pipeline (typo fallback, did-you-mean, popularity ranking, hidden records), the
-FAQ (content validation, phrase/typo matching, the coverage guard, locale
-selection), the conversation log and staff history, the correction overlay and
-its audit trail, the guard (bypass variants, answer screening, over-blocking),
-the evaluation targets, and the escaping of the rendered shell.
+guest/member/staff answers, YA/BATAL confirmation, replay, throttle, the
+per-sender and per-hour model budgets), the search pipeline (typo fallback,
+did-you-mean, popularity ranking, hidden records), the FAQ (content validation,
+phrase/typo matching, the coverage guard, locale selection), the conversation
+log and staff history (stage filter, CSV, model counters), the correction
+overlay and its audit trail, the guard (bypass variants, answer screening,
+over-blocking), the evaluation targets, the optional model fallback (address
+policy including IPv6 and resolved-address checks, saved settings, budgets,
+breaker, automatic answer notice), the staff pages themselves, and the
+escaping of the rendered shell.
 
 Before enabling writes on a real instance, run `php -l` over the new PHP files,
 then `php tarsius clianything:doctor` and the write commands **without**

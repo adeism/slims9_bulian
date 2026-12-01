@@ -10,6 +10,8 @@
  *   php index.php chatbot:ask "pinjaman saya" --role=member --as=123
  *   php index.php chatbot:ask "pinjamkan B00001 ke anggota 123" --commit
  *   php index.php chatbot:ask "ringkasan hari ini" --json
+ *   php index.php chatbot:ask "cari buku sejarah" --locale=id
+ *   php index.php chatbot:ask "pinjaman saya" --role=member --as=M001 --channel=whatsapp
  *
  * `--commit` is the console equivalent of the browser's confirmation
  * button: the same gates (allow_write / allow_bulk), the same audit rows.
@@ -23,7 +25,7 @@ use Commands\Support\CliAnythingCommand;
 
 class ChatbotAsk extends CliAnythingCommand
 {
-    protected string $signature = 'chatbot:ask {message?} {--role=} {--as=} {--commit} {--json}';
+    protected string $signature = 'chatbot:ask {message?} {--role=} {--as=} {--locale=} {--channel=} {--commit} {--json}';
 
     protected string $description = 'Ask the SLiMS chatbot a question (staff, member or guest role)';
 
@@ -53,6 +55,30 @@ class ChatbotAsk extends CliAnythingCommand
         }
 
         $config = \Chatbot\Config::all();
+
+        // The console is the only place both settings can be tried without
+        // editing config: `--locale` answers like the OPAC would, and
+        // `--channel` renders the plain-text form a WhatsApp user sees.
+        $locale = strtolower(trim((string)$this->option('locale')));
+
+        if ($locale !== '') {
+            if (!in_array($locale, ['id', 'en'], true)) {
+                $this->error('--locale must be id or en.');
+
+                return 2;
+            }
+
+            $config['locale'] = $locale;
+        }
+
+        $channel = strtolower(trim((string)$this->option('channel')));
+
+        if ($channel !== '' && !preg_match('/^[a-z0-9_-]{1,20}$/', $channel)) {
+            $this->error('--channel must be a short channel name (e.g. whatsapp, telegram).');
+
+            return 2;
+        }
+
         $actor = \Chatbot\Actor::make($role, $as, $as === '' ? 'Console' : $as);
         $engine = new \Chatbot\Engine($actor, $config, $this->service());
 
@@ -63,6 +89,15 @@ class ChatbotAsk extends CliAnythingCommand
             $response = $engine->commitWrite(['name' => $intent['name'], 'params' => $params]);
         } else {
             $response = $engine->handle($message);
+        }
+
+        if ($channel !== '') {
+            // Same renderer as the webhook, so what is printed here is what
+            // the sender would receive — length cap included.
+            $this->output('[channel=' . $channel . ' locale=' . \Chatbot\Lang::locale($config) . ']');
+            $this->output(\Chatbot\Channel::render($response, \Chatbot\Lang::locale($config), !empty($response['pending'])));
+
+            return $response['ok'] ? 0 : 1;
         }
 
         if ($this->wantsJson()) {

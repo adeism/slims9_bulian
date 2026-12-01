@@ -117,6 +117,9 @@ php index.php clianything:biblio:list --q="sejarah" --limit=5
 php index.php clianything:biblio:list --q="sejarh"            # toleran salah ketik
 php index.php clianything:biblio:list --sort=popular --limit=5 # paling sering dipinjam
 php index.php clianything:loan:list --status=overdue --json
+php index.php clianything:member:list --q=rina --status=active
+php index.php clianything:fines:list --from=2026-11-01 --to=2026-11-30
+php index.php clianything:reserve:list --status=recent
 ```
 
 Setelah sekali menjalankan `php index.php tarsius`, bentuk singkat `php tarsius ...`
@@ -124,13 +127,18 @@ juga tersedia (lihat halaman [Tarsius](03-Tarsius.md)).
 
 | Perintah | Kegunaan | Menulis |
 |---|---|---|
-| `clianything:doctor` | gerbang aktif/tidak, jumlah record, pemeriksaan deployment | tidak |
-| `clianything:biblio:list {--q=} {--sort=} {--limit=}` | pencarian katalog (`sort`: relevance, popular, newest, title) | tidak |
+| `clianything:doctor` | gerbang aktif/tidak, jumlah record, pemeriksaan deployment **dan status chatbot** | tidak |
+| `clianything:biblio:list {--q=} {--sort=} {--limit=} {--offset=} {--hidden}` | pencarian katalog (`sort`: relevance, popular, newest, title); `--hidden` hanya berguna untuk staf | tidak |
 | `clianything:biblio:get {id}` | detail bibliografi | tidak |
 | `clianything:item:get {code}` | satu eksemplar | tidak |
 | `clianything:member:get {id}` | anggota + ringkasan pinjaman | tidak |
-| `clianything:loan:list` | daftar sirkulasi per status | tidak |
-| `clianything:report` | ringkasan angka | tidak |
+| `clianything:member:list {--status=} {--q=} {--limit=} {--offset=} {--reveal}` | cari anggota (`active`/`expired`/`pending`/`all`); PII tetap disamarkan tanpa `--reveal` | tidak |
+| `clianything:loan:list {--status=} {--member=} {--limit=} {--offset=}` | daftar sirkulasi per status, bisa dipaginasi | tidak |
+| `clianything:loan:history {--member=} {--from=} {--to=}` | arsip sirkulasi (`loan_history`), bukan antrean aktif | tidak |
+| `clianything:reserve:list {--status=} {--member=} {--biblio=} {--item=}` | reservasi (`active`/`recent`/`expired`/`all`); **baca saja** | tidak |
+| `clianything:fines:list {--member=} {--from=} {--to=}` | baris denda + total filter | tidak |
+| `clianything:calendar {--from=} {--to=}` | hari tutup dari tabel `holiday` | tidak |
+| `clianything:report {--from=} {--to=}` | ringkasan angka, opsional untuk rentang tanggal | tidak |
 | `clianything:loan:checkout` | peminjaman | **gerbang** |
 | `clianything:loan:checkin` | pengembalian | **gerbang** |
 | `clianything:loan:extend` | perpanjangan | **gerbang** |
@@ -263,6 +271,10 @@ aturan keselamatan. Berkas inilah "halaman manual" versi agen.
 | HTML, bukan JSON | URL bukan endpoint bridge | gunakan `index.php?p=api/cli-anything/v1/...` |
 | `WRITE_DISABLED` | `allow_write` masih `false` | aktifkan setelah uji dry run |
 | `BULK_DISABLED` | >1 record tanpa `allow_bulk` | pecah per item atau aktifkan `allow_bulk` |
+| `PAYLOAD_TOO_LARGE` (413) | body >1 MiB | kirim per item; bridge menolak sebelum mem-parse |
+| `RATE_LIMITED` (429) | >60 request/menit per token+IP | tunggu `Retry-After`, atau kurangi polling |
+| `TABLE_MISSING` (503) | `loan:history` di instalasi tanpa tabel arsip | periksa `clianything:doctor` |
+| Pesan galat tanpa detail | `debug` mati (bawaan) | nyalakan `debug` hanya di staging |
 | `NO_BACKEND` (harness) | belum ada `SLIMS_BASE_URL`/`SLIMS_ROOT` | atur salah satu variabel |
 | `tarsius exited ...` | `php` CLI tanpa ekstensi `mysqli`/`mbstring`/`gettext` | pasang ekstensi tersebut |
 

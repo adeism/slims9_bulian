@@ -45,6 +45,12 @@ final class Llm
     /** @var array<int,string> values the last sanitise() had to change */
     private static $problems = [];
 
+    /** @var array<int,string>|null cached `llm.allow_hosts` */
+    private static $allowHosts = null;
+
+    /** @var callable|null test seam: replaces DNS */
+    private static $resolver = null;
+
     /** @var array resolved configuration */
     private $config;
 
@@ -91,7 +97,10 @@ final class Llm
             'verify_tls' => true,
             'allow_remote' => false,
             'max_calls_per_minute' => 6,
+            'max_calls_per_hour' => 60,
             'use_for_answers' => true,
+            'label_replies' => true,
+            'allow_hosts' => [],
             'circuit_failures' => 3,
             'circuit_cooldown' => 300,
         ], $llm);
@@ -171,7 +180,10 @@ final class Llm
         $values['max_tokens'] = self::number($values['max_tokens'] ?? 256, 16, 4096, 256, 'max_tokens', true);
         $values['temperature'] = self::number($values['temperature'] ?? 0.2, 0.0, 2.0, 0.2, 'temperature', false);
         $values['max_calls_per_minute'] = self::number($values['max_calls_per_minute'] ?? 6, 1, 60, 6, 'max_calls_per_minute', true);
+        $values['max_calls_per_hour'] = self::number($values['max_calls_per_hour'] ?? 60, 1, 3000, 60, 'max_calls_per_hour', true);
         $values['use_for_answers'] = self::flag($values['use_for_answers'] ?? true, 'use_for_answers');
+        $values['label_replies'] = self::flag($values['label_replies'] ?? true, 'label_replies');
+        $values['allow_hosts'] = self::allowList($values['allow_hosts'] ?? []);
         $values['circuit_failures'] = self::number($values['circuit_failures'] ?? 3, 1, 20, 3, 'circuit_failures', true);
         $values['circuit_cooldown'] = self::number($values['circuit_cooldown'] ?? 300, 30, 3600, 300, 'circuit_cooldown', true);
 
@@ -227,11 +239,304 @@ final class Llm
     /**
      * Is the configured host allowed to receive a request?
      *
+     * `hostAllowed()` alone matches the text of the URL. A name that resolves
+     * to a private address, a trailing dot, or an IPv4-mapped IPv6 literal
+     * would slip past it, so the resolved addresses are checked too.
+     *
      * @return bool
      */
     public function reachable(): bool
     {
-        return self::hostAllowed((string)parse_url((string)$this->settings['base_url'], PHP_URL_HOST), !empty($this->settings['allow_remote']));
+        $host = (string)parse_url((string)$this->settings['base_url'], PHP_URL_HOST);
+        $allowRemote = !empty($this->settings['allow_remote']);
+        $trusted = array_values((array)$this->settings['allow_hosts']);
+
+        return self::hostAllowed($host, $allowRemote, $trusted)
+            && self::addressesAllowed($host, $allowRemote, $trusted);
+    }
+
+    /**
+     * Do every address `$host` resolves to pass the same policy?
+     *
+     * Only names can resolve; a literal needs nothing more. Resolution that
+     * fails or returns nothing is refused (fail closed): an operator who
+     * wants an internal name lists it in `allow_hosts`.
+     *
+     * @param string             $host
+     * @param bool               $allowRemote
+     * @param array<int,string>|null $trusted the settings in hand; null = read config
+     * @return bool
+     */
+    public static function addressesAllowed(string $host, bool $allowRemote, ?array $trusted = null): bool
+    {
+        $host = self::normaliseHost($host);
+
+        if ($host === '' || self::isLiteral($host)) {
+            return true;
+        }
+
+        if (self::trusted($host, $trusted) && !self::metadataName($host)) {
+            return true;
+        }
+
+        $addresses = self::resolve($host);
+
+        if ($addresses === []) {
+            return false;
+        }
+
+        foreach ($addresses as $address) {
+            if (!self::hostAllowed($address, $allowRemote, $trusted) || !self::publicAddress($address, $allowRemote)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * A resolved address must not be link-local, or sit in a range that only
+     * exists inside a network (metadata, CGNAT). The allow-list is checked
+     * before this, so an internal model server stays reachable by name.
+     *
+     * @param string $address
+     * @param bool   $allowRemote
+     * @return bool
+     */
+    private static function publicAddress(string $address, bool $allowRemote): bool
+    {
+        if (strpos($address, '169.254.') === 0) {
+            return false;
+        }
+
+        if (preg_match('/^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/', $address)) {
+            return true;
+        }
+
+        if (preg_match('/^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./', $address)) {
+            // 100.64/10, carrier grade NAT: never where a model server lives.
+            return false;
+        }
+
+        if (strpos($address, ':') !== false) {
+            if ($address === '::1' || preg_match('/^f[cd][0-9a-f]{2}:/', $address)) {
+                return true;
+            }
+
+            if (preg_match('/^(fe[89ab][0-9a-f]:|ff[0-9a-f]{2}:)/', $address)) {
+                return false;
+            }
+        }
+
+        return $allowRemote;
+    }
+
+    /**
+     * Lowercase the host and drop the characters that make a literal mean
+     * something else (`[::1]` and `::1`, `example.com.` and `example.com`).
+     *
+     * @param string $host
+     * @return string
+     */
+    public static function normaliseHost(string $host): string
+    {
+        $host = strtolower(trim($host, " \t\n\r\0\x0B[]"));
+
+        while (substr($host, -1) === '.') {
+            $host = substr($host, 0, -1);
+        }
+
+        return $host;
+    }
+
+    /**
+     * Hosts the operator explicitly trusts, from `llm.allow_hosts`.
+     *
+     * A model server reached by name (`host.docker.internal`, `ollama.lan`)
+     * is a normal setup, and "contains no dot" is not a policy. A literal
+     * entry wins over everything, including the private-range rule.
+     *
+     * @param string $host
+     * @return bool
+     */
+    public static function listed(string $host): bool
+    {
+        $host = self::normaliseHost($host);
+
+        if ($host === '') {
+            return false;
+        }
+
+        $list = self::$allowHosts;
+
+        if ($list === null) {
+            // The staff page writes `allow_hosts` to `files/chatbot/llm.php`.
+            // Reading only the config block would make the field a no-op.
+            $list = (new self(Config::all()))->settings['allow_hosts'];
+            self::$allowHosts = is_array($list) ? $list : [];
+            $list = self::$allowHosts;
+        }
+
+        return in_array($host, $list, true);
+    }
+
+    /**
+     * @param mixed $value comma separated string or list
+     * @return array<int,string>
+     */
+    public static function allowList($value): array
+    {
+        if (is_string($value)) {
+            $value = explode(',', $value);
+        }
+
+        if (!is_array($value)) {
+            return [];
+        }
+
+        $hosts = [];
+
+        foreach ($value as $entry) {
+            $host = self::normaliseHost((string)$entry);
+
+            // An allow-list entry skips DNS, so it must never name a cloud
+            // metadata endpoint, and it must look like a host and not a URL.
+            if ($host === '' || strpos($host, '/') !== false || substr($host, 0, 1) === '-') {
+                continue;
+            }
+
+            if (self::metadataName($host)) {
+                continue;
+            }
+
+            if (preg_match('/^[a-z0-9.:_-]+$/', $host)) {
+                $hosts[] = $host;
+            }
+        }
+
+        return array_values(array_unique($hosts));
+    }
+
+    /**
+     * Is `$host` on the list the caller is holding?
+     *
+     * A caller with settings in hand passes them, so a saved page value and
+     * a config-only value can never disagree. A caller without them (a static
+     * check, a command) falls back to the installed configuration.
+     *
+     * @param string                 $host
+     * @param array<int,string>|null $trusted
+     * @return bool
+     */
+    private static function trusted(string $host, ?array $trusted): bool
+    {
+        if (is_null($trusted)) {
+            return self::listed($host);
+        }
+
+        return in_array(self::normaliseHost($host), $trusted, true);
+    }
+
+    /**
+     * Forget the cached allow-list (staff page saves, tests).
+     *
+     * @param array<int,string>|null $hosts
+     * @return void
+     */
+    public static function useAllowHosts(?array $hosts = null): void
+    {
+        self::$allowHosts = $hosts;
+    }
+
+    /**
+     * Replace DNS (tests) or restore it.
+     *
+     * @param callable|null $resolver function(string $host): array
+     * @return void
+     */
+    public static function setResolver(?callable $resolver): void
+    {
+        self::$resolver = $resolver;
+    }
+
+    /**
+     * Names that every cloud answers with instance credentials. They are
+     * refused before the allow-list so an operator cannot open them by typo.
+     *
+     * @param string $host
+     * @return bool
+     */
+    public static function metadataName(string $host): bool
+    {
+        $host = self::normaliseHost($host);
+
+        if ($host === '' || strpos($host, '169.254.') === 0) {
+            return $host !== '';
+        }
+
+        return in_array($host, ['metadata', 'metadata.google.internal', 'metadata.goog', 'instance-data'], true);
+    }
+
+    /**
+     * @param string $host
+     * @return bool
+     */
+    private static function isLiteral(string $host): bool
+    {
+        if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
+            return true;
+        }
+
+        // An IPv6 literal that IPv4-mapping rewrote may still look numeric.
+        return (bool)preg_match('/^[0-9a-f:]+$/', $host) && strpos($host, ':') !== false;
+    }
+
+    /**
+     * Resolve a name to its addresses, IPv4 and IPv6, with a bounded wait.
+     *
+     * @param string $host
+     * @return array<int,string>
+     */
+    private static function resolve(string $host): array
+    {
+        if (!is_null(self::$resolver)) {
+            $fake = call_user_func(self::$resolver, $host);
+
+            return is_array($fake) ? array_values(array_map('strval', $fake)) : [];
+        }
+
+        $addresses = [];
+
+        $v4 = @gethostbynamel($host);
+        if (is_array($v4)) {
+            $addresses = $v4;
+        }
+
+        if (function_exists('dns_get_record')) {
+            $records = @dns_get_record($host, DNS_AAAA);
+
+            if (is_array($records)) {
+                foreach ($records as $record) {
+                    if (!empty($record['ipv6'])) {
+                        $addresses[] = (string)$record['ipv6'];
+                    }
+                }
+            }
+        }
+
+        $clean = [];
+
+        foreach ($addresses as $address) {
+            $address = (string)$address;
+
+            if (filter_var($address, FILTER_VALIDATE_IP) !== false) {
+                $clean[] = strtolower($address);
+            }
+        }
+
+        // A host with no A/AAAA record is either a typo or a name only the
+        // host itself knows; both are refused by the caller.
+        return array_values(array_unique($clean));
     }
 
     /**
@@ -259,6 +564,12 @@ final class Llm
             'temperature' => (float)$this->settings['temperature'],
             'verify_tls' => !empty($this->settings['verify_tls']),
             'max_calls_per_minute' => (int)$this->settings['max_calls_per_minute'],
+            'max_calls_per_hour' => (int)$this->settings['max_calls_per_hour'],
+            'use_for_answers' => !empty($this->settings['use_for_answers']),
+            'label_replies' => !empty($this->settings['label_replies']),
+            'allow_hosts' => (array)$this->settings['allow_hosts'],
+            'circuit_failures' => (int)$this->settings['circuit_failures'],
+            'circuit_cooldown' => (int)$this->settings['circuit_cooldown'],
             'problems' => self::problems(),
         ];
     }
@@ -339,12 +650,30 @@ final class Llm
      * @param bool   $allowRemote
      * @return bool
      */
-    public static function hostAllowed(string $host, bool $allowRemote): bool
+    public static function hostAllowed(string $host, bool $allowRemote, ?array $trusted = null): bool
     {
-        $host = strtolower(trim($host, " \t\n\r\0\x0B[]"));
+        $host = self::normaliseHost($host);
 
         if ($host === '') {
             return false;
+        }
+
+        // An operator who names a host accepts the consequences, including a
+        // model server on a private address. Metadata is the one exception.
+        if (self::trusted($host, $trusted) && !self::metadataName($host)) {
+            return true;
+        }
+
+        // `::ffff:169.254.169.254` and `::ffff:10.0.0.1` are the IPv4
+        // addresses wearing an IPv6 coat; cloud metadata lives at the first.
+        if (preg_match('/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i', $host, $match)) {
+            $host = $match[1];
+        }
+
+        $mapped = self::mappedV4($host);
+
+        if ($mapped !== '') {
+            $host = $mapped;
         }
 
         if (in_array($host, ['metadata.google.internal', 'metadata', 'instance-data', 'metadata.goog'], true)
@@ -364,11 +693,48 @@ final class Llm
             return $allowRemote;
         }
 
-        if ($host === 'localhost' || $host === '::1' || substr($host, -6) === '.local' || strpos($host, '.') === false) {
+        if (preg_match('/^[0-9a-f:.]+$/', $host) && strpos($host, ':') !== false) {
+            // Any other IPv6 literal: loopback and ULA are local, link-local
+            // is never allowed, the rest follows the operator's choice.
+            if ($host === '::1' || preg_match('/^f[cd][0-9a-f]{2}:/', $host)) {
+                return true;
+            }
+
+            if (preg_match('/^fe[89ab][0-9a-f]:/', $host)) {
+                return false;
+            }
+
+            return $allowRemote;
+        }
+
+        if ($host === 'localhost' || substr($host, -6) === '.local' || strpos($host, '.') === false) {
             return true;
         }
 
         return $allowRemote;
+    }
+
+    /**
+     * `::ffff:a9fe:a9fe` (the hexadecimal spelling) back to `169.254.169.254`.
+     *
+     * @param string $host
+     * @return string '' when the host is not an IPv4-mapped IPv6 address
+     */
+    private static function mappedV4(string $host): string
+    {
+        if (strpos($host, ':') === false || strpos($host, '::ffff:') !== 0) {
+            return '';
+        }
+
+        $packed = @inet_pton($host);
+
+        if (!is_string($packed) || strlen($packed) !== 16) {
+            return '';
+        }
+
+        $bytes = substr($packed, 12);
+
+        return (string)inet_ntop($bytes);
     }
 
     // -----------------------------------------------------------------
@@ -543,7 +909,7 @@ final class Llm
                     'language' => $locale === 'id' ? 'Bahasa Indonesia' : 'English',
                 ]),
             ],
-            ['role' => 'user', 'content' => trim(Str::slice($question, 0, 500))],
+            ['role' => 'user', 'content' => trim(Str::slice($question, 0, Engine::PROMPT_MESSAGE_LIMIT))],
         ];
     }
 
@@ -795,7 +1161,7 @@ final class Llm
         }
 
         $status = 0;
-        $lines = isset($http_response_header) && is_array($http_response_header) ? $http_response_header : [];
+        $lines = self::responseHeaders();
 
         foreach ($lines as $line) {
             if (preg_match('#^HTTP/\d\.\d\s+(\d{3})#', (string)$line, $match)) {
@@ -804,6 +1170,30 @@ final class Llm
         }
 
         return ['status' => $status, 'body' => (string)$raw, 'error' => ''];
+    }
+
+    /**
+     * Response headers of the last http wrapper call.
+     *
+     * The magic `$http_response_header` variable is deprecated in PHP 8.5;
+     * `http_get_last_response_headers()` exists since 8.4. Both are absent
+     * when the call never happened, and a missing header list is harmless.
+     *
+     * @return array<int,string>
+     */
+    private static function responseHeaders(): array
+    {
+        $lines = function_exists('http_get_last_response_headers')
+            ? http_get_last_response_headers()
+            : null;
+
+        // PHP 8.5 deprecates the variable itself, so it is only read on the
+        // versions that have no replacement.
+        if (!is_array($lines) && PHP_VERSION_ID < 80500 && isset($GLOBALS['http_response_header'])) {
+            $lines = $GLOBALS['http_response_header'];
+        }
+
+        return is_array($lines) ? $lines : [];
     }
 
     /**
@@ -889,9 +1279,7 @@ final class Llm
             return false;
         }
 
-        $dir = dirname($this->path);
-
-        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+        if (!LogStore::ensureDir(dirname($this->path))) {
             return false;
         }
 
@@ -907,6 +1295,12 @@ final class Llm
             'verify_tls' => (bool)$clean['verify_tls'],
             'allow_remote' => (bool)$clean['allow_remote'],
             'max_calls_per_minute' => (int)$clean['max_calls_per_minute'],
+            'max_calls_per_hour' => (int)$clean['max_calls_per_hour'],
+            'use_for_answers' => (bool)$clean['use_for_answers'],
+            'label_replies' => (bool)$clean['label_replies'],
+            'allow_hosts' => array_values((array)$clean['allow_hosts']),
+            'circuit_failures' => (int)$clean['circuit_failures'],
+            'circuit_cooldown' => (int)$clean['circuit_cooldown'],
             'updated_at' => gmdate('c'),
         ];
 

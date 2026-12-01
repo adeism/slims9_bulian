@@ -61,6 +61,11 @@ final class View
 
         $chips = Intent::chips($role, $locale);
 
+        // The input ceiling is the one the engine enforces, not a second
+        // hard-coded 500: a library that allows 2000-char questions could
+        // not type them, and one that allows 40 let the browser accept 500.
+        $maxLength = max(40, min(2000, (int)($config['max_message_length'] ?? 500)));
+
         $subtitleKey = 'ui_subtitle_' . $role;
         $subtitle = Lang::t($locale, $subtitleKey);
 
@@ -74,6 +79,7 @@ final class View
             . ' data-feedback="' . (!empty($config['log']['enabled']) && !empty($config['log']['feedback']) ? '1' : '0') . '"'
             . ' data-strings="' . self::e(self::json($strings)) . '"'
             . ' data-chips="' . self::e(self::json($chips)) . '"'
+            . ' data-maxlength="' . (int)$maxLength . '"'
             . '>';
         $html[] = '  <header class="chatbot__head">';
         $html[] = '    <div class="chatbot__titles">';
@@ -91,7 +97,7 @@ final class View
         $html[] = '  <div class="chatbot__chips" aria-label="' . self::e(Lang::t($locale, 'ui_chips')) . '"></div>';
         $html[] = '  <form class="chatbot__form" autocomplete="off">';
         $html[] = '    <label class="chatbot__sr" for="chatbot-input-' . self::e($role) . '">' . self::e(Lang::t($locale, 'ui_placeholder')) . '</label>';
-        $html[] = '    <input id="chatbot-input-' . self::e($role) . '" class="chatbot__input" type="text" maxlength="500" placeholder="' . self::e(Lang::t($locale, 'ui_placeholder')) . '">';
+        $html[] = '    <input id="chatbot-input-' . self::e($role) . '" class="chatbot__input" type="text" maxlength="' . (int)$maxLength . '" placeholder="' . self::e(Lang::t($locale, 'ui_placeholder')) . '">';
         $html[] = '    <button class="chatbot__send" type="submit">' . self::e(Lang::t($locale, 'ui_send')) . '</button>';
         $html[] = '  </form>';
         $html[] = '  <p class="chatbot__meta">' . self::e(Lang::t($locale, 'ui_powered')) . '</p>';

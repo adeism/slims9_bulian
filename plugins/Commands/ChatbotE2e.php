@@ -30,20 +30,40 @@ class ChatbotE2e extends CliAnythingCommand
 
     protected string $description = 'Read-only chatbot smoke test against the live database (needs CHATBOT_E2E=1)';
 
-    /** @var array<int,array{0:string,1:string,2:string}> message, role, expected intent */
+    /**
+     * message, role, expected intent, and the fields the reply must contain.
+     *
+     * The third element is what a live database can break that the offline
+     * suite cannot: a column renamed, a join that returns nothing under
+     * ONLY_FULL_GROUP_BY, a header printed with an empty count. A dialogue
+     * that reaches the right intent but renders nothing fails here.
+     *
+     * @var array<int,array{0:string,1:string,2:string,3?:array<int,string>}>
+     */
     const DIALOGUES = [
         ['halo', 'guest', 'greeting'],
         ['bantuan', 'guest', 'help'],
         ['jam buka', 'guest', 'faq.answer'],
-        ['cari buku sejarah', 'guest', 'biblio.list'],
-        ['apakah buku #1 tersedia', 'guest', 'biblio.get'],
+        ['terima kasih', 'guest', 'thanks'],
+        ['siapa saya', 'member', 'whoami'],
+        ['cari buku sejarah', 'guest', 'biblio.list', ['list']],
+        ['buku terbaru', 'guest', 'biblio.list', ['list']],
+        ['apakah buku #1 tersedia', 'guest', 'biblio.get', ['facts']],
+        ['cek item B00001', 'staff', 'item.get', ['facts']],
         ['pinjaman saya', 'member', 'my.loans'],
-        ['denda saya', 'member', 'my.profile'],
-        ['profil saya', 'member', 'my.profile'],
+        ['denda saya', 'member', 'my.profile', ['facts']],
+        ['profil saya', 'member', 'my.profile', ['facts']],
         ['pinjaman terlambat', 'staff', 'loan.list'],
-        ['ringkasan hari ini', 'staff', 'report.summary'],
-        ['anggota 1', 'staff', 'member.get'],
-        ['cek item B00001', 'staff', 'item.get'],
+        ['daftar pinjaman', 'staff', 'loan.list'],
+        ['ringkasan hari ini', 'staff', 'report.summary', ['facts']],
+        ['doctor', 'staff', 'doctor', ['facts']],
+        ['anggota 1', 'staff', 'member.get', ['facts']],
+        // Negative: a search that finds nothing must still answer, and must
+        // not invent a list. Offline this is a fake; here it is MySQL.
+        ['cari buku zzzzz', 'guest', 'biblio.list', ['no-list']],
+        // Both locales: the message resolves the same, the copy differs.
+        ['cari buku sejarah', 'guest', 'biblio.list', ['list', 'id']],
+        ['pinjaman saya', 'member', 'my.loans', ['id']],
     ];
 
     protected function handle()
@@ -65,13 +85,56 @@ class ChatbotE2e extends CliAnythingCommand
             $_SESSION = [];
             \Chatbot\RateLimit::reset();
 
+            $checks = isset($dialogue[3]) && is_array($dialogue[3]) ? $dialogue[3] : [];
+            $runConfig = $config;
+
+            // A locale marker is not a content check: it switches the run.
+            if (in_array('id', $checks, true)) {
+                $runConfig['locale'] = 'id';
+                $checks = array_values(array_diff($checks, ['id']));
+            }
+
             $actor = $this->actor($dialogue[1]);
-            $engine = new Engine($actor, $config, $this->service());
+            $engine = new Engine($actor, $runConfig, $this->service());
             $response = $engine->handle($dialogue[0]);
             $intent = (string)($response['meta']['intent'] ?? Intent::NONE);
-            $ok = !empty($response['ok'])
-                && $intent === $dialogue[2]
-                && trim((string)($response['reply']['text'] ?? '')) !== '';
+            $text = trim((string)($response['reply']['text'] ?? ''));
+            $problems = [];
+
+            if (empty($response['ok'])) {
+                $problems[] = 'not ok';
+            }
+
+            if ($intent !== $dialogue[2]) {
+                $problems[] = 'intent ' . $intent;
+            }
+
+            if ($text === '') {
+                $problems[] = 'empty text';
+            }
+
+            foreach ($checks as $check) {
+                if ($check === 'list' && !$this->hasBlock($response, 'list')) {
+                    $problems[] = 'no list rendered';
+                }
+
+                if ($check === 'no-list' && $this->hasBlock($response, 'list')) {
+                    $problems[] = 'invented a list for a miss';
+                }
+
+                if ($check === 'facts' && !$this->hasBlock($response, 'facts')) {
+                    $problems[] = 'no facts rendered';
+                }
+            }
+
+            // A location or a fine is personal data; the guest and member
+            // surfaces must not leak a raw name or address that the service
+            // was supposed to mask.
+            if ($dialogue[1] !== 'staff' && $this->leaksPii($response)) {
+                $problems[] = 'possible PII in reply';
+            }
+
+            $ok = $problems === [];
 
             if (!$ok) {
                 $failed++;
@@ -83,6 +146,7 @@ class ChatbotE2e extends CliAnythingCommand
                 'expected' => $dialogue[2],
                 'intent' => $intent,
                 'ok' => $ok,
+                'problems' => $problems,
                 'error' => (string)($response['error']['code'] ?? ''),
             ];
         }
@@ -111,7 +175,13 @@ class ChatbotE2e extends CliAnythingCommand
             if ($result['ok']) {
                 $this->output($line);
             } else {
-                $this->error($line . ($result['error'] !== '' ? ' (' . $result['error'] . ')' : ''));
+                $why = implode('; ', (array)($result['problems'] ?? []));
+
+                if ($why === '' && $result['error'] !== '') {
+                    $why = 'error ' . $result['error'];
+                }
+
+                $this->error($line . ($why !== '' ? ' — ' . $why : ''));
             }
         }
 
@@ -124,6 +194,49 @@ class ChatbotE2e extends CliAnythingCommand
         $this->error(sprintf('%d of %d dialogues failed.', $failed, count($results)));
 
         return 1;
+    }
+
+    /**
+     * @param array  $response
+     * @param string $type
+     * @return bool
+     */
+    private function hasBlock(array $response, string $type): bool
+    {
+        foreach ((array)($response['reply']['blocks'] ?? []) as $block) {
+            if ((string)($block['type'] ?? '') === $type) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Cheap shape test, not a database check: an @-address, a long digit run
+     * that looks like a phone number, or a masked-but-empty marker.
+     *
+     * @param array $response
+     * @return bool
+     */
+    private function leaksPii(array $response): bool
+    {
+        $text = (string)($response['reply']['text'] ?? '');
+
+        foreach ((array)($response['reply']['blocks'] ?? []) as $block) {
+            $text .= ' ' . (string)($block['text'] ?? '');
+
+            foreach ((array)($block['items'] ?? []) as $item) {
+                $text .= ' ' . (string)($item['title'] ?? '') . ' ' . (string)($item['meta'] ?? '') . ' ' . (string)($item['value'] ?? '');
+            }
+        }
+
+        if (preg_match('/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/', $text)) {
+            return true;
+        }
+
+        // 08xx / 62xx with 8+ digits: an unmasked phone number.
+        return (bool)preg_match('/(?:\+?62|0)8[0-9][0-9\s.\-]{6,}/', $text);
     }
 
     /**

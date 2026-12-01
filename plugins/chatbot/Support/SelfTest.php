@@ -48,6 +48,7 @@ final class SelfTest
         self::stock($cases);
         self::http($cases);
         self::resilience($cases);
+        self::continuation($cases);
 
         Config::override(null);
         $_SESSION = [];
@@ -580,7 +581,6 @@ final class SelfTest
         // The SQL fragments are built from the same token list, so the
         // placeholder count must match the parameter count exactly.
         $method = new \ReflectionMethod($class, 'biblioSearchFragment');
-        $method->setAccessible(true);
         $fake = (new \ReflectionClass($class))->newInstanceWithoutConstructor();
 
         $exact = (array)$method->invoke($fake, ['sejarah', 'indonesia'], 'exact');
@@ -1284,7 +1284,7 @@ final class SelfTest
             ]);
         }
 
-        $first = History::page($log, History::filters(['days' => 7], $now));
+        $first = History::page($log, History::filters(['days' => 7, 'stage' => ''], $now));
         $last = History::page($log, History::filters(['days' => 7, 'page' => 9], $now));
 
         self::add(
@@ -1316,16 +1316,86 @@ final class SelfTest
             (string)$down['total']
         );
 
+        // A stage filter is a prefix: `llm` must find `llm`, `llm-error`,
+        // `llm-circuit`, ... and none of the non-model rows.
+        $stageRows = [
+            ['surface' => 'opac', 'role' => 'guest', 'q' => 'a', 'intent' => 'llm.answer', 'stage' => 'llm', 'ms' => 900],
+            ['surface' => 'opac', 'role' => 'guest', 'q' => 'b', 'intent' => 'none', 'stage' => 'llm-error', 'ms' => 3],
+            ['surface' => 'opac', 'role' => 'guest', 'q' => 'c', 'intent' => 'none', 'stage' => 'llm-circuit', 'ms' => 1],
+            ['surface' => 'opac', 'role' => 'guest', 'q' => 'd', 'intent' => 'biblio.list', 'stage' => 'exact', 'ms' => 5],
+            ['surface' => 'opac', 'role' => 'guest', 'q' => 'e', 'intent' => 'faq', 'stage' => 'faq', 'faq_id' => 'hours', 'ms' => 2],
+        ];
+
+        foreach ($stageRows as $stageRow) {
+            $log->record($stageRow);
+        }
+
+        $onlyModel = $log->records(array_merge(History::filters(['days' => 7], $now), ['stage' => 'llm', 'since' => 0]));
+        $stageSummary = History::summary($log, array_merge(History::filters(['days' => 7], $now), ['since' => 0]));
+        $noStage = $log->records(['stage' => '', 'since' => 0]);
+
+        // A label is not a sentence: `:up helpful` as an <option> prints the
+        // placeholder literally. Check every filter label the page uses.
+        $labels = [];
+
+        foreach (['history_feedback_filter', 'history_stage', 'history_stage_any', 'history_search'] as $labelKey) {
+            foreach (['en', 'id'] as $labelLocale) {
+                $text = Lang::t($labelLocale, $labelKey);
+
+                if ($text === $labelKey || strpos($text, ':') !== false) {
+                    $labels[] = $labelLocale . ':' . $labelKey . '=' . $text;
+                }
+            }
+        }
+
+        self::add(
+            $cases,
+            'history: the filter labels are labels, not sentences with placeholders',
+            $labels === [],
+            json_encode($labels)
+        );
+
+        self::add(
+            $cases,
+            'history: the model numbers read as sentences in both languages',
+            strpos(Lang::t('en', 'history_llm', ['llm' => 3, 'failed' => 1]), '3') === 0
+                && strpos(Lang::t('id', 'history_llm', ['llm' => 3, 'failed' => 1]), '3') === 0
+                && Lang::t('en', 'history_llm', ['llm' => 3, 'failed' => 1]) !== Lang::t('id', 'history_llm', ['llm' => 3, 'failed' => 1]),
+            Lang::t('en', 'history_llm', ['llm' => 3, 'failed' => 1])
+        );
+
+        self::add(
+            $cases,
+            'history: the stage filter groups model answers and model failures',
+            count($onlyModel) === 3
+                && count($noStage) === 125
+                && $stageSummary['llm'] === 1
+                && $stageSummary['llm_failed'] === 2
+                && History::stageLabel('llm-error', 'en') === 'Model failed'
+                && History::stageLabel('llm-error', 'id') === 'Model gagal'
+                && History::stageLabel('made-up-stage', 'en') === 'made-up-stage',
+            json_encode(['rows' => count($onlyModel), 'llm' => $stageSummary['llm'], 'failed' => $stageSummary['llm_failed']])
+        );
+
+        self::add(
+            $cases,
+            'history: the stage select offers the filters the log actually writes',
+            in_array('llm', History::stages(), true)
+                && in_array('llm-error', History::stages(), true)
+                && in_array('llm-budget', History::stages(), true)
+                && History::stageLabel('', 'en') === 'Any stage'
+        );
+
         $summary = History::summary($log, History::filters(['days' => 7], $now));
 
         self::add(
             $cases,
             'history: the summary counts answered, unanswered and FAQ answers',
-            $summary['total'] === 120
-                && $summary['faq'] === 12
-                && $summary['unanswered'] === 24
-                && $summary['answered'] === 96
-                && $summary['answered_pct'] === 80.0,
+            $summary['total'] === 125
+                && $summary['faq'] === 13
+                && $summary['unanswered'] === 26
+                && $summary['answered'] === 99
+                && $summary['answered_pct'] === 79.2,
             json_encode($summary)
         );
 
@@ -1334,18 +1404,23 @@ final class SelfTest
             'surface' => 'opac',
             'role' => 'guest',
             'intent' => 'none',
+            'stage' => 'llm-error',
             'faq_id' => '',
             'guard' => '',
             'feedback' => 'down',
             'ms' => 12,
+            'tokens_in' => 120,
+            'tokens_out' => 30,
             'q' => 'jam buka, "sabtu"',
         ]]);
 
         self::add(
             $cases,
             'history: CSV has a header and quotes commas and quotes',
-            strpos($csv, 'time,surface,role') === 0
+            strpos($csv, 'time,surface,role,intent,stage,faq_id') === 0
+                && strpos($csv, 'llm-error') !== false
                 && strpos($csv, '"jam buka, ""sabtu"""') !== false
+                && strpos($csv, ',12,120,30,') !== false
                 && substr_count($csv, "\n") === 2,
             $csv
         );
@@ -1386,6 +1461,27 @@ final class SelfTest
         $guest = ['role' => Policy::GUEST];
         $member = ['role' => Policy::MEMBER];
         $off = array_merge($config, ['admin_history' => false]);
+
+        // Each staff surface has its own switch. `admin_llm` was missing from
+        // the whitelist, so the LLM page refused every administrator: the
+        // menu appeared, the page said "Unauthorized.".
+        $surfaces = [];
+
+        foreach (Admin::FLAGS as $flag) {
+            $surfaces[$flag] = Admin::can($staff, $config, $flag);
+        }
+
+        self::add(
+            $cases,
+            'admin: every staff surface opens for staff and closes for a guest',
+            $surfaces['admin_history'] === true
+                && $surfaces['admin_overlay'] === true
+                && $surfaces['admin_rules'] === true
+                && $surfaces['admin_llm'] === true
+                && Admin::can($guest, $config, 'admin_llm') === false
+                && Admin::can($staff, array_merge($config, ['admin_llm' => false]), 'admin_llm') === false,
+            json_encode($surfaces)
+        );
         $noLog = array_merge($config, ['log' => array_merge($config['log'], ['enabled' => false])]);
 
         self::add(
@@ -2180,6 +2276,118 @@ final class SelfTest
         $store->putAction('expiry-test', ['intent' => Intent::MY_EXTEND, 'params' => []], 60, time() - 600);
         self::add($cases, 'channel: stale pending action is dropped', is_null($store->takeAction('expiry-test')));
 
+        // ---- the model budget must survive a request with no session -----
+        // A webhook has no $_SESSION, so the per-session counter limits
+        // nothing there; the sender store is the only counter that persists.
+        // `max_calls_per_hour` is a *different* limit and must stay out of
+        // the way of this one.
+        $webhookDir = self::tempDir('channel-llm');
+        $webhookConfig = array_merge($config, [
+            'llm' => array_merge(Llm::defaults(), [
+                'enabled' => true,
+                'base_url' => 'http://127.0.0.1:11434/v1',
+                'model' => 'llama3.1:8b',
+                'max_calls_per_minute' => 1,
+                'max_calls_per_hour' => 100,
+            ]),
+            'channel' => array_merge($config['channel'], ['storage_dir' => $webhookDir]),
+        ]);
+        $llmCalls = [];
+        Llm::setTransport(function ($method, $url, $headers, $body) use (&$llmCalls) {
+            $llmCalls[] = $url;
+
+            return [
+                'status' => 200,
+                'body' => json_encode([
+                    'model' => 'llama3.1:8b',
+                    'choices' => [['message' => ['content' => 'Jawaban model untuk kanal.']]],
+                ]),
+                'error' => '',
+            ];
+        });
+
+        $emptyService = function () {
+            $svc = new TestService();
+            $svc->emptyQueries = ['apa itu literasi informasi'];
+
+            return $svc;
+        };
+
+        $firstAsk = Channel::handle(
+            ['channel' => 'whatsapp', 'from' => '628555', 'text' => 'apa itu literasi informasi'],
+            $webhookConfig,
+            $emptyService(),
+            $headers
+        );
+        $callsAfterFirst = count($llmCalls);
+        $_SESSION = [];
+        $secondAsk = Channel::handle(
+            ['channel' => 'whatsapp', 'from' => '628555', 'text' => 'apa itu literasi informasi'],
+            $webhookConfig,
+            $emptyService(),
+            $headers
+        );
+
+        self::add(
+            $cases,
+            'channel: the model is called once per sender, even with no session',
+            $firstAsk['ok'] === true
+                && strpos($firstAsk['reply'], 'Jawaban model untuk kanal.') !== false
+                && $callsAfterFirst === 1
+                && count($llmCalls) === 1
+                && strpos($secondAsk['reply'], 'Jawaban model untuk kanal.') === false,
+            json_encode(['first' => $firstAsk['reply'], 'second' => $secondAsk['reply'], 'calls' => count($llmCalls)])
+        );
+
+        // A finished bucket must not stay in the file forever: the store is
+        // long-lived and every sender file would grow.
+        $pruneDir = self::tempDir('channel-prune');
+        $pruneStore = new ChannelStore(array_merge($webhookConfig['channel'], ['storage_dir' => $pruneDir]));
+        $pruneFile = rtrim($pruneDir, '/') . '/' . sha1('a') . '.php';
+        $pruneStore->allow('a', 'llm', 5, 60, 1000);
+        $before = (string)@file_get_contents($pruneFile);
+        // A different bucket now, two hours later: the spent one has no
+        // meaning any more and must not be carried along.
+        $pruneStore->allow('a', 'other', 5, 60, 1000 + 7201);
+        $after = (string)@file_get_contents($pruneFile);
+
+        self::add(
+            $cases,
+            'channel: a spent bucket is dropped instead of kept forever',
+            strpos($before, '"llm"') !== false
+                && strpos($after, '"llm"') === false
+                && strpos($after, '"other"') !== false,
+            json_encode(['before' => substr($before, 0, 90), 'after' => substr($after, 0, 90)])
+        );
+
+        // The whole installation is capped as well: each sender has their
+        // own minute bucket, so a second sender would otherwise reach the
+        // model again. With one call per hour, they cannot.
+        $hourConfig = array_merge($webhookConfig, ['llm' => array_merge($webhookConfig['llm'], ['max_calls_per_hour' => 1])]);
+        $thirdAsk = Channel::handle(
+            ['channel' => 'telegram', 'from' => '777', 'text' => 'apa itu literasi informasi'],
+            $hourConfig,
+            $emptyService(),
+            $headers
+        );
+        $fourthAsk = Channel::handle(
+            ['channel' => 'whatsapp', 'from' => '628999', 'text' => 'apa itu literasi informasi'],
+            $hourConfig,
+            $emptyService(),
+            $headers
+        );
+
+        self::add(
+            $cases,
+            'channel: the hourly budget covers every sender, not one',
+            count($llmCalls) === 1
+                && strpos($thirdAsk['reply'], 'Jawaban model untuk kanal.') === false
+                && strpos($fourthAsk['reply'], 'Jawaban model untuk kanal.') === false,
+            json_encode(['calls' => count($llmCalls), 'third' => $thirdAsk['reply'], 'fourth' => $fourthAsk['reply']])
+        );
+
+        Llm::setTransport(null);
+
         foreach ((array)glob(rtrim($dir, '/') . '/*') as $file) {
             @unlink($file);
         }
@@ -2456,6 +2664,348 @@ final class SelfTest
             $inSync ? 'identical or standalone' : 'out of sync with plugins/Commands/Support/CliAnything.php'
         );
 
+        // ---- D1: the CI gate the plan asks for must exist and be wired ----
+        $repo = dirname(__DIR__, 3);
+        $workflow = $repo . '/.github/workflows/chatbot.yml';
+        $yaml = is_file($workflow) ? (string)file_get_contents($workflow) : '';
+
+        self::add(
+            $cases,
+            'ci: a workflow runs the suite on the PHP versions the README claims',
+            $yaml !== ''
+                && strpos($yaml, "CHATBOT_TESTS") !== false
+                && strpos($yaml, "plugins/chatbot/tests/run.php") !== false
+                && strpos($yaml, "'7.4'") !== false
+                && strpos($yaml, "'8.5'") !== false
+                && strpos($yaml, 'pytest') !== false,
+            $yaml === '' ? 'missing .github/workflows/chatbot.yml' : 'present'
+        );
+
+        // ---- the data directory is HTTP-proof from whichever writer ------
+        // The log, the overlay, the guard, the breaker and `llm.php` (key!)
+        // all live in one directory. Only the channel store used to write the
+        // deny rule, so an install without the webhook had none.
+        $dataDir = self::tempDir('datadir');
+        $writer = new LogStore(array_merge(self::config(), [
+            'log' => array_merge(self::config()['log'], ['dir' => $dataDir . '/nested']),
+        ]));
+        $writer->record(['q' => 'halo', 'role' => 'guest', 'surface' => 'opac', 'intent' => Intent::GREETING]);
+        $deny = $dataDir . '/nested/.htaccess';
+        $denyRule = is_file($deny) ? (string)file_get_contents($deny) : '';
+
+        self::add(
+            $cases,
+            'storage: the first write creates a deny-all .htaccess and index.html',
+            strpos($denyRule, 'Require all denied') === 0
+                && is_file($dataDir . '/nested/index.html')
+                && LogStore::denyHtaccess() === LogStore::DENY_HTACCESS,
+            json_encode(['htaccess' => substr($denyRule, 0, 40)])
+        );
+
+        $writable = is_writable($dataDir . '/nested') && (int)substr(sprintf('%o', fileperms($dataDir . '/nested')), -4) === 700;
+
+        self::add(
+            $cases,
+            'storage: the data directory is private, not just present',
+            $writable,
+            json_encode(['mode' => substr(sprintf('%o', fileperms($dataDir . '/nested')), -4)])
+        );
+
+        // An operator may have tightened the rule; a second write must not
+        // overwrite it.
+        @file_put_contents($deny, "Deny from 1.2.3.4\n");
+        $writer->record(['q' => 'lagi', 'role' => 'guest', 'surface' => 'opac', 'intent' => Intent::GREETING]);
+        $kept = (string)file_get_contents($deny);
+
+        self::add(
+            $cases,
+            'storage: an existing .htaccess is never overwritten',
+            trim($kept) === 'Deny from 1.2.3.4'
+        );
+
+        // The console commands are pages too, for a terminal: a missing key
+        // there prints `ui_empty_message` to an operator.
+        $commandDir = dirname(__DIR__, 2) . '/Commands';
+        $commandMissing = [];
+
+        foreach ((array)glob($commandDir . '/Chatbot*.php') as $command) {
+            if (!preg_match_all("/Lang::t\(\s*\$[a-zA-Z]+,\s*'([a-z0-9_]+)'/i", (string)file_get_contents($command), $m)) {
+                continue;
+            }
+
+            foreach (array_unique($m[1]) as $key) {
+                foreach (['en', 'id'] as $locale) {
+                    if (!isset(Lang::messages($locale)[$key])) {
+                        $commandMissing[] = basename($command) . ':' . $locale . ':' . $key;
+                    }
+                }
+            }
+        }
+
+        self::add(
+            $cases,
+            'commands: every label the console prints exists in both languages',
+            $commandMissing === [],
+            json_encode($commandMissing)
+        );
+
+        // ---- page text is text, not template code ------------------------
+        // `Lang::t()` with a missing key returns the key, so a typo renders
+        // literally on screen. Scan the page sources for the keys they use and
+        // fail on any that neither language defines.
+        $missing = [];
+
+        foreach ((array)glob(dirname(__DIR__) . '/pages/*.php') as $page) {
+            if (basename($page) === 'opac.php') {
+                continue;
+            }
+
+            if (!preg_match_all("/Lang::t\(\s*\$[a-zA-Z]+,\s*'([a-z0-9_]+)'/i", (string)file_get_contents($page), $m)) {
+                continue;
+            }
+
+            foreach (array_unique($m[1]) as $key) {
+                foreach (['en', 'id'] as $locale) {
+                    if (strpos(Lang::t($locale, $key, array_fill_keys($m[0], 'x')), $key) === 0) {
+                        $missing[] = basename($page) . ':' . $locale . ':' . $key;
+                    }
+                }
+            }
+        }
+
+        // D3: the engine, the channel renderer and the history reader print
+        // labels too, and a typo there reaches a visitor's screen as
+        // `ui_something` instead of a sentence.
+        $supportMissing = [];
+
+        foreach ((array)glob(dirname(__DIR__) . '/Support/*.php') as $source) {
+            $name = basename($source);
+
+            if (in_array($name, ['SelfTest.php', 'Lang.php', 'TestService.php'], true)) {
+                continue;
+            }
+
+            $code = (string)file_get_contents($source);
+
+            if (!preg_match_all("/Lang::t\(\s*[^,]+,\s*'([a-z0-9_]+)'/i", $code, $m)) {
+                continue;
+            }
+
+            foreach (array_unique($m[1]) as $key) {
+                // `greet_`, `examples_` and `ui_role_` are prefixes: the role
+                // is appended at runtime, so the suffix has to be checked.
+                $suffixes = in_array($key, ['greet_', 'examples_', 'ui_role_'], true)
+                    ? ['guest', 'member', 'staff']
+                    : [''];
+
+                foreach ($suffixes as $suffix) {
+                    foreach (['en', 'id'] as $locale) {
+                        if (!isset(Lang::messages($locale)[$key . $suffix])) {
+                            $supportMissing[] = $name . ':' . $locale . ':' . $key . $suffix;
+                        }
+                    }
+                }
+            }
+        }
+
+        self::add(
+            $cases,
+            'support: every label the engine and channel print exists in both languages',
+            $supportMissing === [],
+            implode(', ', $supportMissing)
+        );
+
+        self::add(
+            $cases,
+            'pages: every label a staff page prints exists in both languages',
+            $missing === [],
+            json_encode(array_slice($missing, 0, 12))
+        );
+
+        // ---- the HTTP bridge is a transport, and a transport is guarded ----
+        // The bridge reaches the same database as the chat, with a shared
+        // token and no session. Body size, request rate and the wording of an
+        // error all had to be added there; they are tested here because the
+        // chatbot suite is the offline suite that actually runs.
+        $bridge = dirname(__DIR__, 2) . '/Commands/Support/';
+        $guardClass = $bridge . 'BridgeGuard.php';
+        $exceptionClass = $bridge . 'CliAnythingException.php';
+
+        if (is_file($guardClass) && is_file($exceptionClass)) {
+            require_once $exceptionClass;
+            require_once $guardClass;
+        }
+
+        $guardOk = class_exists('Commands\\Support\\BridgeGuard');
+        $rateDir = self::tempDir('bridge-rate');
+        $rateFile = $rateDir . '/rate.json';
+        $bodyOk = false;
+        $limitOk = false;
+        $pruneOk = false;
+        $genericOk = false;
+
+        if ($guardOk) {
+            $class = 'Commands\\Support\\BridgeGuard';
+            $guard = new $class($rateFile, 1000);
+
+            $bodyOk = $guard->bodyAllowed(['CONTENT_LENGTH' => $class::MAX_BODY])
+                && !$guard->bodyAllowed(['CONTENT_LENGTH' => $class::MAX_BODY + 1])
+                && $guard->bodyAllowed([])
+                && $guard->readBody(function () {
+                    return str_repeat('x', 1048577);
+                })['too_large'] === true
+                && $guard->readBody(function () {
+                    return '{"a":1}';
+                })['raw'] === '{"a":1}';
+
+            $allowed = 0;
+            for ($i = 0; $i < $class::RATE_LIMIT + 5; $i++) {
+                $allowed += $guard->allow('token-fingerprint')['allowed'] ? 1 : 0;
+            }
+
+            $blocked = $guard->allow('token-fingerprint');
+            $later = new $class($rateFile, 1000 + $class::RATE_WINDOW + 1);
+            $limitOk = $allowed === $class::RATE_LIMIT
+                && $blocked['allowed'] === false
+                && $blocked['retry_after'] > 0
+                && $later->allow('token-fingerprint')['allowed'] === true;
+
+            // A quiet week must not leave a week of buckets on disk.
+            $pruneFile = self::tempDir('bridge-prune') . '/rate.json';
+            (new $class($pruneFile, 1000))->allow('old-one');
+            (new $class($pruneFile, 1000))->allow('old-two');
+            (new $class($pruneFile, 1000 + $class::RATE_WINDOW * 3))->allow('new-one');
+
+            $pruned = json_decode((string)@file_get_contents($pruneFile), true);
+            $pruneOk = is_array($pruned) && count($pruned['buckets'] ?? []) === 1;
+
+            $leak = new \Commands\Support\CliAnythingException('QUERY_FAILED', 'SELECT * FROM member WHERE pin = 1234');
+            $generic = $leak->toArray(false);
+            $verbose = $leak->toArray(true);
+            $genericOk = $generic['error']['code'] === 'QUERY_FAILED'
+                && strpos($generic['error']['message'], 'SELECT') === false
+                && strpos($generic['error']['message'], 'member') === false
+                && strpos($verbose['error']['message'], 'SELECT') !== false;
+        }
+
+        self::add(
+            $cases,
+            'bridge: an oversized body is refused before it is parsed',
+            $bodyOk,
+            $guardOk ? 'guard loaded' : 'plugins/Commands/Support/BridgeGuard.php missing'
+        );
+
+        self::add(
+            $cases,
+            'bridge: one caller cannot spend more than its bucket',
+            $limitOk,
+            json_encode(['file' => is_file($rateFile)])
+        );
+
+        self::add(
+            $cases,
+            'bridge: a spent bucket is dropped instead of kept',
+            $pruneOk,
+            $guardOk ? (string)@file_get_contents($rateFile) : 'guard missing'
+        );
+
+        self::add(
+            $cases,
+            'bridge: an internal error keeps its code but not its SQL',
+            $genericOk,
+            $guardOk ? json_encode($leak->toArray(false)) : 'guard missing'
+        );
+
+        // ---- /schema describes what the router actually registers -------
+        $schemaOk = false;
+        $schemaDetail = 'bridge classes missing';
+
+        if ($guardOk) {
+            $httpClass = $bridge . 'CliAnythingHttp.php';
+
+            if (class_exists('Commands\\Support\\CliAnything') && is_file($httpClass)) {
+                // CliAnythingHttp extends nothing but references CliAnything
+                // statically; loading it here keeps the chatbot suite runnable
+                // on an install without the Commands plugin.
+                require_once $httpClass;
+            }
+
+            $described = class_exists('Commands\\Support\\CliAnythingHttp')
+                ? \Commands\Support\CliAnythingHttp::schema()
+                : ['endpoints' => [], 'error' => 'class missing'];
+            $plugin = (string)@file_get_contents(dirname(__DIR__, 3) . '/plugins/cli_anything/cli_anything.plugin.php');
+            $missingRoutes = [];
+
+            foreach ((array)$described['endpoints'] as $endpoint) {
+                // `/biblio/{id}` is registered as `/biblio/[*:id]`; the
+                // item route names its parameter `code`.
+                $path = (string)$endpoint['path'];
+
+                if (strpos($path, '{code}') !== false) {
+                    $path = str_replace('{code}', '[*:code]', $path);
+                } elseif (strpos($path, '{id}') !== false) {
+                    $path = str_replace('{id}', '[*:id]', $path);
+                }
+
+                if (strpos($plugin, "'" . $endpoint['method'] . "', '/cli-anything/v1" . $path . "'") === false) {
+                    $missingRoutes[] = $endpoint['method'] . ' ' . $endpoint['path'];
+                }
+            }
+
+            // 13 reads + 3 writes, the same number of routes the plugin maps.
+            $schemaOk = $missingRoutes === [] && count((array)$described['endpoints']) === 16;
+            $schemaDetail = json_encode($missingRoutes);
+        }
+
+        self::add(
+            $cases,
+            'bridge: /schema lists every route the plugin registers',
+            $schemaOk,
+            $schemaDetail
+        );
+
+        // ---- the staff pages can actually be opened ----------------------
+        // `admin/plugin_container.php` starts no session, so a page that only
+        // checks Actor::fromAdmin() refuses every administrator. Any page
+        // registered under System must start the staff session itself.
+        $pages = glob(dirname(__DIR__) . '/pages/*.php');
+        $unprotected = [];
+        $unopened = [];
+
+        foreach ((array)$pages as $page) {
+            $source = (string)@file_get_contents($page);
+            $name = basename($page);
+
+            if (strpos($source, "session_check.inc.php") === false && strpos($source, "session.inc.php") === false) {
+                if ($name !== 'opac.php') {
+                    $unprotected[] = $name;
+                }
+            }
+
+            if (strpos($source, 'INDEX_AUTH') !== false && strpos($source, "defined('INDEX_AUTH')") === false) {
+                $unopened[] = $name;
+            }
+        }
+
+        self::add(
+            $cases,
+            'stock: every staff page starts the session it checks',
+            $unprotected === [] && $unopened === [],
+            json_encode(['without session' => $unprotected, 'without INDEX_AUTH' => $unopened])
+        );
+
+        // The console class resolves `Lang` in its own namespace: without the
+        // import, `chatbot:llm --ask` dies before it can test a connection.
+        $command = (string)@file_get_contents(dirname(__DIR__, 2) . '/Commands/ChatbotLlm.php');
+        $importsLang = (bool)preg_match('/^use Chatbot\\\\Lang;/m', $command);
+
+        self::add(
+            $cases,
+            'stock: chatbot:llm imports the Lang class it calls',
+            $importsLang && strpos($command, 'Lang::locale(') !== false,
+            $importsLang ? 'imported' : 'missing use Chatbot\\Lang'
+        );
+
         // No database here: a greeting must answer from the rule table, which
         // proves the service is resolved lazily and never at page load.
         $_SESSION = [];
@@ -2712,6 +3262,149 @@ final class SelfTest
             json_encode(['stored' => array_keys($stored), 'audit' => substr($audit, 0, 120)])
         );
 
+        // A save from the page must not drop the keys the page cannot show,
+        // or turn them off by omission.
+        $complete = self::tempDir('llmsave');
+        $tuned = new Llm(array_merge($on, ['llm' => array_merge($on['llm'], ['file' => $complete . '/llm.php'])]));
+        $tuned->save([
+            'model' => 'llama3.1:8b',
+            'max_calls_per_hour' => 12,
+            'use_for_answers' => false,
+            'circuit_failures' => 5,
+            'circuit_cooldown' => 120,
+            'label_replies' => false,
+            'allow_hosts' => 'ollama.lan, 127.0.0.1',
+        ], []);
+        $reloaded = new Llm(array_merge($on, ['llm' => array_merge($on['llm'], ['file' => $complete . '/llm.php'])]));
+        $kept = $reloaded->settings();
+
+        // A typo in the config block must not become "0 calls per minute",
+        // which would silently disable the model for everyone.
+        $guarded = Config::sanitise(array_merge(Config::defaults(), [
+            'llm' => ['max_calls_per_minute' => 'abc', 'max_calls_per_hour' => 99999],
+        ]));
+
+        self::add(
+            $cases,
+            'config: a broken rate limit falls back instead of blocking the model',
+            (int)$guarded['llm']['max_calls_per_minute'] === 6
+                && (int)$guarded['llm']['max_calls_per_hour'] === 3000
+                && $guarded['llm']['label_replies'] === true
+                && $guarded['llm']['allow_hosts'] === [],
+            json_encode(['minute' => $guarded['llm']['max_calls_per_minute'], 'hour' => $guarded['llm']['max_calls_per_hour']])
+        );
+
+        self::add(
+            $cases,
+            'llm: saving keeps the keys the form does not post',
+            (int)$kept['max_calls_per_hour'] === 12
+                && $kept['use_for_answers'] === false
+                && (int)$kept['circuit_failures'] === 5
+                && (int)$kept['circuit_cooldown'] === 120
+                && $kept['label_replies'] === false
+                && $kept['allow_hosts'] === ['ollama.lan', '127.0.0.1'],
+            json_encode($kept)
+        );
+
+        // The list the page saves must be the list the client obeys. Reading
+        // only the config block made the field a no-op: the page wrote
+        // `files/chatbot/llm.php`, the client checked `config/chatbot.php`.
+        $listDir = self::tempDir('llmsave-list');
+        $listConfig = array_merge($on, [
+            'llm' => array_merge($on['llm'], [
+                'file' => $listDir . '/llm.php',
+                'allow_hosts' => [],
+                'base_url' => 'http://model.lan:11434/v1',
+            ]),
+        ]);
+        (new Llm($listConfig))->save(['allow_hosts' => 'model.lan, 169.254.169.254'], []);
+        Llm::setResolver(function () {
+            return [];
+        });
+
+        $reloaded = new Llm($listConfig);
+        $obeyed = $reloaded->reachable();
+        $settings = $reloaded->settings();
+        Llm::setResolver(null);
+
+        self::add(
+            $cases,
+            'llm: the allow-list the page saves is the one the client obeys',
+            $obeyed
+                && $settings['allow_hosts'] === ['model.lan']
+                && Llm::metadataName('metadata.google.internal.')
+                && Llm::metadataName('169.254.169.254'),
+            json_encode(['reachable' => $obeyed, 'saved' => $settings['allow_hosts']])
+        );
+
+        Llm::useAllowHosts([]);
+        $spoofed = [
+            '::ffff:169.254.169.254' => Llm::hostAllowed('[::ffff:169.254.169.254]', true),
+            '::ffff:a9fe:a9fe' => Llm::hostAllowed('[::ffff:a9fe:a9fe]', true),
+            'trailing dot' => Llm::hostAllowed('metadata.google.internal.', true),
+            'ipv4 mapped private' => Llm::hostAllowed('[::ffff:10.0.0.1]', false),
+            'link local v6' => Llm::hostAllowed('[fe80::1]', true),
+            'ula v6' => Llm::hostAllowed('[fd00::1]', false),
+            'plain metadata' => Llm::hostAllowed('169.254.169.254', true),
+        ];
+
+        self::add(
+            $cases,
+            'llm: metadata addresses cannot be smuggled in as IPv6, dotted names or ports',
+            $spoofed['::ffff:169.254.169.254'] === false
+                && $spoofed['::ffff:a9fe:a9fe'] === false
+                && $spoofed['trailing dot'] === false
+                && $spoofed['ipv4 mapped private'] === true
+                && $spoofed['link local v6'] === false
+                && $spoofed['ula v6'] === true
+                && $spoofed['plain metadata'] === false,
+            json_encode($spoofed)
+        );
+
+        // The resolved-address gate: a literal is already an address, so it
+        // passes through (the URL check above refused it), while a name whose
+        // addresses are all public is fine. A name that cannot be resolved is
+        // refused instead of guessed.
+        Llm::setResolver(function (string $host) {
+            return $host === 'model.internal.example' ? ['127.0.0.1'] : [];
+        });
+
+        $gate = [
+            'literal' => Llm::addressesAllowed('127.0.0.1', true),
+            'private name' => Llm::addressesAllowed('model.internal.example', false),
+            'private name remote' => Llm::addressesAllowed('model.internal.example', true),
+            'missing name' => Llm::addressesAllowed('slims-model.invalid', true),
+        ];
+        Llm::setResolver(null);
+
+        self::add(
+            $cases,
+            'llm: a name is allowed only when every resolved address is',
+            $gate['literal'] === true
+                && $gate['private name'] === true
+                && $gate['private name remote'] === true
+                && $gate['missing name'] === false,
+            json_encode($gate)
+        );
+
+        // The allow-list is the documented way to reach a private name.
+        Llm::useAllowHosts(['ollama.lan']);
+        $listed = Llm::hostAllowed('ollama.lan', false);
+        $notListed = Llm::hostAllowed('ollama.lan.', false);
+        $listedMetadata = Llm::hostAllowed('169.254.169.254', false);
+
+        self::add(
+            $cases,
+            'llm: the allow-list trusts a private name and nothing else',
+            $listed === true
+                && $notListed === true
+                && $listedMetadata === false
+                && Llm::allowList('999.999.999.999, 169.254.169.254, https://x/y') === ['999.999.999.999'],
+            json_encode(['listed' => $listed, 'entries' => Llm::allowList('999.999.999.999, 169.254.169.254, https://x/y')])
+        );
+
+        Llm::useAllowHosts([]);
+
         Llm::setTransport(null);
     }
 
@@ -2922,6 +3615,134 @@ final class SelfTest
                 && strpos((string)($throttled['reply']['text'] ?? ''), 'Literasi') === false
         );
 
+        // ---- the file the staff page writes is the gate -------------------
+        // The page saves `files/chatbot/llm.php`; the engine used to read
+        // `enabled` from the config block first, so a model switched on in
+        // the UI never answered. The file must win.
+        $fileDir = self::tempDir('llmgate');
+        $filePath = $fileDir . '/llm.php';
+        @file_put_contents($filePath, "<?php\nreturn " . var_export([
+            'enabled' => true,
+            'provider' => 'openai',
+            'base_url' => 'http://127.0.0.1:11434/v1',
+            'model' => 'llama3.1:8b',
+            'api_key' => '',
+            'timeout' => 5,
+            'max_tokens' => 64,
+            'temperature' => 0.2,
+            'verify_tls' => true,
+            'allow_remote' => false,
+            'max_calls_per_minute' => 6,
+        ], true) . ";\n");
+
+        $fileConfig = $config;
+        $fileConfig['llm'] = array_merge(Llm::defaults(), ['enabled' => false, 'file' => $filePath]);
+        $sent = [];
+        $_SESSION = [];
+        RateLimit::reset();
+        $fromFile = (new Engine(['role' => 'guest'], $fileConfig, $empty(), true))->handle($question);
+
+        self::add(
+            $cases,
+            'llm answer: a model enabled in files/chatbot/llm.php is actually used',
+            count($sent) === 1
+                && ($fromFile['meta']['stage'] ?? '') === 'llm'
+                && ($fromFile['reply']['text'] ?? '') === $answerText,
+            json_encode(['requests' => count($sent), 'stage' => $fromFile['meta']['stage'] ?? null])
+        );
+
+        // ...and the reverse: the file switches it off even when the config
+        // block says on.
+        @file_put_contents($filePath, "<?php\nreturn " . var_export([
+            'enabled' => false,
+            'base_url' => 'http://127.0.0.1:11434/v1',
+            'model' => 'llama3.1:8b',
+        ], true) . ";\n");
+        $sent = [];
+        $_SESSION = [];
+        RateLimit::reset();
+        $fromOffFile = (new Engine(['role' => 'guest'], $fileConfig, $empty(), true))->handle($question);
+
+        self::add(
+            $cases,
+            'llm answer: a model disabled in the file is not called, config aside',
+            $sent === [] && ($fromOffFile['meta']['stage'] ?? '') !== 'llm'
+        );
+
+        // ---- the installation-wide hourly budget -------------------------
+        $budgetConfig = $config;
+        $budgetConfig['llm'] = array_merge($config['llm'], ['max_calls_per_hour' => 1, 'max_calls_per_minute' => 60]);
+        $budgetDir = self::tempDir('llmbudget');
+        $budgetConfig['channel'] = array_merge(
+            isset($budgetConfig['channel']) && is_array($budgetConfig['channel']) ? $budgetConfig['channel'] : [],
+            ['enabled' => true, 'token' => 'secret', 'storage_dir' => $budgetDir]
+        );
+        $sent = [];
+        $_SESSION = [];
+        RateLimit::reset();
+        (new Engine(['role' => 'guest'], $budgetConfig, $empty(), true))->handle($question);
+        $budgetSpent = count($sent);
+        $overBudget = (new Engine(['role' => 'guest'], $budgetConfig, $empty(), true))->handle($question);
+
+        self::add(
+            $cases,
+            'llm answer: the hourly budget is shared by every session',
+            $budgetSpent === 1
+                && count($sent) === 1
+                && ($overBudget['meta']['stage'] ?? '') === 'llm-budget'
+                && strpos((string)($overBudget['reply']['text'] ?? ''), 'Literasi') === false,
+            json_encode(['stage' => $overBudget['meta']['stage'] ?? null])
+        );
+
+        // ---- the visitor knows an automatic answer when they see one -----
+        $labelledConfig = $config;
+        $labelledConfig['llm'] = array_merge($config['llm'], ['label_replies' => true]);
+        $sent = [];
+        $_SESSION = [];
+        RateLimit::reset();
+        $labelled = (new Engine(['role' => 'guest'], $labelledConfig, $empty(), true))->handle($question);
+        $notice = self::blockOfType($labelled, 'notice');
+
+        $quietConfig = $config;
+        $quietConfig['llm'] = array_merge($config['llm'], ['label_replies' => false]);
+        $sent = [];
+        $_SESSION = [];
+        RateLimit::reset();
+        $quiet = (new Engine(['role' => 'guest'], $quietConfig, $empty(), true))->handle($question);
+
+        self::add(
+            $cases,
+            'llm answer: a model reply can be marked as automatic, and only then',
+            ($labelled['meta']['stage'] ?? '') === 'llm'
+                && ($notice['text'] ?? '') === Lang::t('en', 'llm_reply_notice')
+                && self::blockOfType($quiet, 'notice') === [],
+            json_encode(['notice' => $notice])
+        );
+
+        // ---- a question longer than the prompt limit is flagged ----------
+        // A webhook accepts any length, so only it can produce a question
+        // longer than the prompt keeps.
+        $longQuestion = trim(str_repeat('jelaskan literasi informasi ', 40));
+        $cutConfig = $config;
+        $cutConfig['max_message_length'] = 2000;
+        $cutConfig['llm'] = array_merge($config['llm'], ['label_replies' => false]);
+        $cutService = new TestService();
+        $cutService->emptyQueries = [$longQuestion];
+        $sent = [];
+        $_SESSION = [];
+        RateLimit::reset();
+        $cut = (new Engine(['role' => 'guest'], $cutConfig, $cutService, true))->handle($longQuestion);
+        $cutRequest = json_decode((string)($sent[0]['body'] ?? ''), true);
+
+        self::add(
+            $cases,
+            'llm answer: a question cut for the prompt is flagged in the log',
+            ($cut['meta']['stage'] ?? '') === 'llm'
+                && !empty($cut['meta']['llm']['truncated'])
+                && Str::length((string)($cutRequest['messages'][1]['content'] ?? '')) <= Engine::PROMPT_MESSAGE_LIMIT,
+            json_encode($cut['meta']['llm'] ?? null)
+        );
+
         // ---- the reply is capped ------------------------------------------
         $answerText = trim(str_repeat('kata ', 400));
         $sent = [];
@@ -2946,6 +3767,379 @@ final class SelfTest
      * @param array $cases
      * @return void
      */
+    /**
+     * C1/C2: "yang kedua" and "lihat lainnya" continue the previous answer,
+     * and the browser/channel stores carry only ids and offsets.
+     *
+     * @param array $cases
+     * @return void
+     */
+    private static function continuation(array &$cases)
+    {
+        $_SESSION = [];
+        RateLimit::reset();
+
+        // ---- intent level -----------------------------------------------
+        $r = Intent::resolve('yang kedua', 'guest');
+        self::add(
+            $cases,
+            'intent: "yang kedua" is a pointer, not a search',
+            $r['name'] === Intent::FOLLOW_UP && (int)$r['params']['pick'] === 2,
+            json_encode($r)
+        );
+
+        $r = Intent::resolve('lihat lainnya', 'guest');
+        self::add(
+            $cases,
+            'intent: "lihat lainnya" asks for the next page',
+            $r['name'] === Intent::FOLLOW_UP && !empty($r['params']['more']),
+            json_encode($r)
+        );
+
+        $r = Intent::resolve('buku kedua tentang sejarah', 'guest');
+        self::add(
+            $cases,
+            'intent: a bare ordinal inside a search stays a search',
+            $r['name'] === Intent::BIBLIO_LIST,
+            json_encode($r)
+        );
+
+        // ---- engine level ------------------------------------------------
+        $service = new TestService();
+        $engine = new Engine(Actor::anonymous('guest'), self::config(), $service);
+
+        $first = $engine->handle('cari buku panjang');
+        $memory = $engine->context();
+        self::add(
+            $cases,
+            'continuation: a paged answer remembers ids and a next offset',
+            !empty($first['ok'])
+                && count((array)$memory['ids']) === 5
+                && (int)$memory['total'] === 12
+                && (int)$memory['offset'] === 0
+                && !empty($first['meta']['more']['offset'])
+                && in_array(Lang::t('en', 'follow_more_label'), (array)$first['suggestions'], true),
+            json_encode(['memory' => $memory, 'more' => $first['meta']['more'] ?? null])
+        );
+
+        $second = $engine->handle('lihat lainnya');
+        self::add(
+            $cases,
+            'continuation: "lihat lainnya" shows the next five rows',
+            !empty($second['ok'])
+                && (string)($second['meta']['stage'] ?? '') === 'follow-more'
+                && (int)($second['meta']['more']['offset'] ?? 0) === 10
+                && (int)($engine->context()['offset'] ?? -1) === 5
+                && strpos((string)$second['reply']['text'], 'Judul Panjang 6') === false,
+            json_encode(['reply' => $second['reply']['text'] ?? '', 'meta' => $second['meta'] ?? []])
+        );
+
+        // The list re-anchors on the page just shown, so "the second one"
+        // after paging means the second row of *that* page.
+        $picked = $engine->handle('yang kedua');
+        $titles = [];
+        foreach ((array)($picked['reply']['blocks'] ?? []) as $block) {
+            foreach ((array)($block['items'] ?? []) as $item) {
+                $titles[] = (string)($item['value'] ?? '');
+            }
+        }
+
+        self::add(
+            $cases,
+            'continuation: "the second one" opens the second row it is pointing at',
+            !empty($picked['ok'])
+                && (string)($picked['meta']['stage'] ?? '') === 'follow-pick'
+                && in_array('Judul Panjang 7', $titles, true),
+            json_encode(['titles' => $titles, 'meta' => $picked['meta'] ?? []])
+        );
+
+        $fresh = new Engine(Actor::anonymous('guest'), self::config(), new TestService());
+        $lost = $fresh->handle('yang kedua');
+        self::add(
+            $cases,
+            'continuation: without a previous list it says so instead of guessing',
+            !empty($lost['ok']) && strpos((string)$lost['reply']['text'], 'no list') !== false,
+            json_encode($lost['reply']['text'] ?? '')
+        );
+
+        // The session must not become a transcript: ids and offsets only.
+        $seed = new Engine(Actor::anonymous('guest'), self::config(), new TestService());
+        $seed->seed([
+            'ids' => [201, 202],
+            'offset' => 0,
+            'total' => 12,
+            'q' => 'rahasia pemustaka',
+            'sort' => 'relevance',
+            'member_id' => 'M001',
+        ]);
+        $seeded = $seed->context();
+        self::add(
+            $cases,
+            'continuation: seeded context keeps ids and a short query, drops identity',
+            $seeded['ids'] === [201, 202]
+                && $seeded['q'] === 'rahasia pemustaka'
+                && !isset($seeded['member_id'])
+                && strlen((string)$seed->context()['q']) <= 120,
+            json_encode($seeded)
+        );
+
+        // ---- channel store --------------------------------------------
+        $dir = self::tempDir('channel-context');
+        $storeConfig = ['storage_dir' => $dir];
+        $store = new ChannelStore($storeConfig);
+        $store->putContext('whatsapp|628', ['ids' => [5, 6], 'offset' => 5, 'total' => 12], 900);
+        $read = $store->context('whatsapp|628');
+        self::add(
+            $cases,
+            'channel: the follow-up pointer survives between webhooks',
+            $read['ids'] === [5, 6] && (int)$read['offset'] === 5,
+            json_encode($read)
+        );
+
+        // ---- C3: thumbs up/down as a word -------------------------------
+        $config = array_merge(self::config(), [
+            'channel' => array_merge(self::config()['channel'], [
+                'enabled' => true,
+                'token' => 'kanal-rahasia',
+                'storage_dir' => $dir,
+            ]),
+            'log' => array_merge(self::config()['log'], [
+                'enabled' => true,
+                'feedback' => true,
+                'dir' => self::tempDir('channel-feedback'),
+            ]),
+        ]);
+
+        $headers = ['X-Chatbot-Token' => 'kanal-rahasia'];
+        $first = Channel::handle(['channel' => 'whatsapp', 'from' => '6281', 'text' => 'cari buku sejarah'], $config, new TestService(), $headers);
+        $up = Channel::handle(['channel' => 'whatsapp', 'from' => '6281', 'text' => 'membantu'], $config, new TestService(), $headers);
+
+        $log = new LogStore($config);
+        $rows = $log->records(['surface' => 'whatsapp']);
+        $marked = false;
+
+        foreach ($rows as $row) {
+            if ((string)($row['feedback'] ?? '') === 'up') {
+                $marked = true;
+            }
+        }
+
+        self::add(
+            $cases,
+            'channel: "membantu" marks the previous answer without answering it',
+            !empty($first['ok']) && !empty($up['ok'])
+                && (string)$up['intent'] === Intent::NONE
+                && $marked,
+            json_encode(['up' => $up, 'rows' => array_slice($rows, 0, 2)])
+        );
+
+        // ---- A3/A4/A5/A7/A8: the new readers build valid SQL -------------
+        // The fixtures are fake; the SQL and the shape of the payload are
+        // real, so a dropped argument or a placeholder mismatch fails here
+        // rather than on a live database.
+        if (!class_exists('ChatbotReadsFake', false)) {
+            eval('namespace Chatbot; class ChatbotReadsFake extends \Commands\Support\CliAnything {
+                public $rowsQueue = [];
+                public $scalarQueue = [];
+                public $sql = [];
+                public $params = [];
+                public function __construct() {}
+                protected function rows(string $sql, array $params = []): array {
+                    $this->sql[] = $sql;
+                    $this->params[] = $params;
+                    $next = array_shift($this->rowsQueue);
+                    return is_array($next) ? $next : [];
+                }
+                protected function scalar(string $sql, array $params = []) {
+                    $this->sql[] = $sql;
+                    $this->params[] = $params;
+                    $next = array_shift($this->scalarQueue);
+                    return is_null($next) ? 0 : $next;
+                }
+                protected function row(string $sql, array $params = []) {
+                    $this->sql[] = $sql;
+                    $this->params[] = $params;
+                    $next = array_shift($this->rowsQueue);
+                    return is_array($next) ? $next : [];
+                }
+            }');
+        }
+
+        $reads = new \Chatbot\ChatbotReadsFake();
+        $reads->rowsQueue = [[
+            ['member_id' => 'M001', 'member_name' => 'Rina', 'member_email' => 'rina@example.id', 'member_phone' => '0812', 'member_type_name' => 'Siswa', 'expire_date' => '2026-01-01', 'is_pending' => 0],
+        ]];
+        $reads->scalarQueue = [1];
+        $members = $reads->memberList('all', 'rina', 10, 20, true);
+        $paginationSql = strpos((string)$reads->sql[0], 'LIMIT 10 OFFSET 20') !== false;
+        $masked = (string)$members['items'][0]['member_email'] !== 'rina@example.id';
+
+        self::add(
+            $cases,
+            'reads: member list paginates, masks PII and filters by status',
+            $paginationSql
+                && $masked
+                && !empty($members['items'][0]['is_expired'])
+                && $members['offset'] === 20,
+            json_encode(['sql' => $reads->sql[0] ?? '', 'item' => $members['items'][0] ?? null])
+        );
+
+        $reads = new \Chatbot\ChatbotReadsFake();
+        $reads->rowsQueue = [
+            [['fines_id' => 1, 'debet' => 5000, 'credit' => 0, 'fines_date' => '2026-11-02', 'member_id' => 'M001']],
+            ['bal' => 2500, 'debit' => 9000, 'paid' => 6500],
+        ];
+        $reads->scalarQueue = [7];
+        $fines = $reads->finesList('M001', '2026-11-01', '2026-11-30', 10, 0);
+        $finesSql = implode(' ', $reads->sql);
+
+        $inStep = true;
+
+        foreach ($reads->sql as $index => $statement) {
+            if (substr_count($statement, '?') !== count((array)($reads->params[$index] ?? []))) {
+                $inStep = false;
+            }
+        }
+
+        self::add(
+            $cases,
+            'reads: fines keep every placeholder and parameter in step',
+            strpos($finesSql, 'fines_date >= ?') !== false && $inStep,
+            json_encode(['sql' => $reads->sql, 'params' => $reads->params])
+        );
+
+        self::add(
+            $cases,
+            'reads: fines carry the balance of the whole filter, not of the page',
+            strpos($finesSql, 'fines_date >= ?') !== false
+                && (int)($fines['fines']['charged'] ?? 0) === 9000
+                && (int)($fines['fines']['paid'] ?? 0) === 6500
+                && (int)($fines['fines']['balance'] ?? 0) === 2500,
+            json_encode($fines)
+        );
+
+        $reads = new \Chatbot\ChatbotReadsFake();
+        $reads->rowsQueue = [[
+            ['reserve_id' => 3, 'biblio_id' => 12, 'member_id' => 'M001', 'item_code' => 'B00001', 'reserve_date' => '2026-11-25'],
+        ]];
+        $reads->scalarQueue = [1];
+        $reserve = $reads->reserveList('active', '', 0, '', 10, 0);
+
+        self::add(
+            $cases,
+            'reads: reservations are read-only and report waiting days',
+            isset($reserve['items'][0]['waiting_days'])
+                && (int)$reserve['items'][0]['waiting_days'] >= 0
+                && strpos(implode(' ', $reads->sql), 'DELETE') === false
+                && strpos(implode(' ', $reads->sql), 'INSERT') === false,
+            json_encode($reserve['items'][0] ?? null)
+        );
+
+        $reads = new \Chatbot\ChatbotReadsFake();
+        $reads->scalarQueue = [0];
+        $missing = 'none';
+
+        try {
+            $reads->loanHistory('M001', '', '', 10, 0);
+        } catch (\Commands\Support\CliAnythingException $error) {
+            $missing = $error->errorCode();
+        }
+
+        self::add(
+            $cases,
+            'reads: a database without loan_history says TABLE_MISSING',
+            $missing === 'TABLE_MISSING',
+            (string)$missing
+        );
+
+        $reads = new \Chatbot\ChatbotReadsFake();
+        $reads->rowsQueue = [[['holiday_id' => 1, 'holiday_dayname' => 'Monday', 'holiday_date' => '2026-12-25', 'description' => 'Natal']]];
+        $calendar = $reads->calendarList('2026-12-01', '2026-12-31');
+
+        self::add(
+            $cases,
+            'reads: the calendar lists closed days for a range',
+            count((array)$calendar['closed_days']) === 1
+                && (string)$calendar['closed_days'][0]['holiday_date'] === '2026-12-25',
+            json_encode($calendar)
+        );
+
+        // ---- B6: HMAC + dedupe ------------------------------------------
+        $raw = json_encode(['channel' => 'whatsapp', 'from' => '6282', 'text' => 'halo', 'message_id' => 'wamid.TEST1']);
+        $signed = array_merge($headers, ['X-Hub-Signature-256' => 'sha256=' . hash_hmac('sha256', $raw, 'app-secret')]);
+
+        self::add(
+            $cases,
+            'webhook: a valid Meta signature passes and a wrong one does not',
+            Channel::signatureValid('sha256=' . hash_hmac('sha256', $raw, 'app-secret'), 'app-secret', $raw)
+                && !Channel::signatureValid('sha256=' . str_repeat('0', 64), 'app-secret', $raw)
+                && !Channel::signatureValid('', 'app-secret', $raw)
+                && Channel::signatureValid('', '', $raw),
+            'signature'
+        );
+
+        $signedConfig = array_merge($config, [
+            'channel' => array_merge($config['channel'], ['signature_secret' => 'app-secret', 'storage_dir' => self::tempDir('channel-signature')]),
+        ]);
+
+        $unsigned = Channel::handle(array_merge(['channel' => 'whatsapp', 'from' => '6282', 'text' => 'halo', 'message_id' => 'wamid.TEST0']), $signedConfig, new TestService(), $headers);
+        $badSigned = Channel::handle(array_merge(['channel' => 'whatsapp', 'from' => '6282', 'text' => 'halo', 'message_id' => 'wamid.TEST1', '__raw' => $raw]), $signedConfig, new TestService(), array_merge($headers, ['X-Hub-Signature-256' => 'sha256=' . str_repeat('a', 64)]));
+        $goodSigned = Channel::handle(array_merge(['channel' => 'whatsapp', 'from' => '6282', 'text' => 'halo', 'message_id' => 'wamid.TEST2', '__raw' => $raw]), $signedConfig, new TestService(), array_merge($headers, ['X-Hub-Signature-256' => 'sha256=' . hash_hmac('sha256', $raw, 'app-secret')]));
+
+        self::add(
+            $cases,
+            'webhook: with a secret set, unsigned and badly signed bodies are refused',
+            (int)$unsigned['status'] === 401
+                && (int)$badSigned['status'] === 401
+                && (int)$goodSigned['status'] === 200,
+            json_encode(['unsigned' => $unsigned['status'], 'bad' => $badSigned['status'], 'good' => $goodSigned['status']])
+        );
+
+        $dedupeDir = self::tempDir('channel-dedupe');
+        $dedupeConfig = array_merge($config, [
+            'channel' => array_merge($config['channel'], ['storage_dir' => $dedupeDir, 'signature_secret' => '']),
+            'log' => array_merge($config['log'], ['dir' => self::tempDir('channel-dedupe-log')]),
+        ]);
+
+        $payload = ['channel' => 'whatsapp', 'from' => '6283', 'text' => 'pinjaman saya'];
+        $one = Channel::handle(array_merge($payload, ['message_id' => 'wamid.DUP']), $dedupeConfig, new TestService(), $headers);
+        $two = Channel::handle(array_merge($payload, ['message_id' => 'wamid.DUP']), $dedupeConfig, new TestService(), $headers);
+        $none = Channel::handle($payload, $dedupeConfig, new TestService(), $headers);
+        $noneTwo = Channel::handle($payload, $dedupeConfig, new TestService(), $headers);
+
+        self::add(
+            $cases,
+            'webhook: a redelivered message id is answered once, plain repeats are not',
+            !empty($one['ok'])
+                && !empty($two['ok'])
+                && strpos((string)$two['reply'], 'already answered') !== false
+                && !empty($none['ok'])
+                && !empty($noneTwo['ok'])
+                && strpos((string)$noneTwo['reply'], 'already answered') === false,
+            json_encode(['one' => $one['reply'], 'two' => $two['reply'], 'noneTwo' => $noneTwo['reply']])
+        );
+
+        // ---- C4: tokens reach the summary ------------------------------
+        $tokenConfig = array_merge($config, [
+            'log' => array_merge($config['log'], ['dir' => self::tempDir('tokens')]),
+        ]);
+        $tokenLog = new LogStore($tokenConfig);
+        $tokenLog->record(['req' => LogStore::reqId(), 'intent' => 'llm.answer', 'stage' => 'llm', 'tokens_in' => 120, 'tokens_out' => 30]);
+        $tokenLog->record(['req' => LogStore::reqId(), 'intent' => 'llm.answer', 'stage' => 'llm', 'tokens_in' => 80, 'tokens_out' => 20]);
+        $tokenLog->record(['req' => LogStore::reqId(), 'intent' => 'biblio.list']);
+        $tokenSummary = $tokenLog->summary(['since' => time() - 3600]);
+
+        self::add(
+            $cases,
+            'log: token usage is summed and averaged, not guessed',
+            (int)$tokenSummary['tokens_in'] === 200
+                && (int)$tokenSummary['tokens_out'] === 50
+                && (int)$tokenSummary['tokens_total'] === 250
+                && (int)$tokenSummary['tokens_avg'] === 125,
+            json_encode($tokenSummary)
+        );
+    }
+
     private static function resilience(array &$cases)
     {
         $_SESSION = [];

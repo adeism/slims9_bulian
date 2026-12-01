@@ -226,7 +226,7 @@ final class Guard
         $path = self::path($config);
         $dir = dirname($path);
 
-        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+        if (!LogStore::ensureDir($dir)) {
             return ['ok' => false, 'error' => 'The rule directory cannot be created.'];
         }
 

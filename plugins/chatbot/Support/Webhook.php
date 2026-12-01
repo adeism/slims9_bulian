@@ -37,13 +37,13 @@ final class Webhook
         }
 
         $payload = json_decode($body['raw'], true, 32);
+        $payload = is_array($payload) ? $payload : [];
 
-        $result = Channel::handle(
-            is_array($payload) ? $payload : [],
-            $config,
-            null,
-            self::headers()
-        );
+        // The signature covers the bytes Meta sent, not the decoded array:
+        // re-encoding would change key order and whitespace.
+        $payload['__raw'] = (string)$body['raw'];
+
+        $result = Channel::handle($payload, $config, null, self::headers());
 
         Http::respond([
             'ok' => (bool)$result['ok'],
